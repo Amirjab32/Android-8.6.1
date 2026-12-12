@@ -27291,6 +27291,8 @@ function importTasksJSON(jsonString, mode, filterTags) {
     return { success: false, count: 0, error: (err == null ? void 0 : err.message) || "خطا در پردازش داده‌های فایل." };
   }
 }
+const APP_VERSION = "8.6.1";
+const APP_VERSION_FA = toPersianDigits(APP_VERSION);
 const DB_NAME$1 = "focusflow_snapshots_db";
 const STORE_NAME$1 = "snapshots";
 const DB_VERSION$1 = 1;
@@ -29438,6 +29440,11 @@ const EMPTY_META = {
   snoozedUntilByCallId: {},
   completedTodayByCallId: {}
 };
+let preferencesWriteChain = Promise.resolve();
+function enqueuePreferencesWrite(op) {
+  preferencesWriteChain = preferencesWriteChain.then(() => op()).catch(() => {
+  });
+}
 function isAndroidNativeCallRuntime() {
   try {
     return Capacitor.isNativePlatform() && Capacitor.getPlatform() === "android";
@@ -29597,14 +29604,60 @@ function completeCallStepLinkedItem(step2, dateStr = getGregorianToday()) {
   }
   return { habitCompleted, taskCompleted: taskCompleted2 };
 }
-function computeRemainingCallTimerSec(session, nowMs = Date.now()) {
-  const started = Number(session.timerStartedAt);
+function computeRemainingCallTimerSec(session, nowMs = Date.now(), currentElapsedRealtimeMs) {
   const target = Number(session.timerTargetSec);
-  if (!Number.isFinite(started) || started <= 0 || !Number.isFinite(target) || target <= 0) {
+  if (!Number.isFinite(target) || target <= 0) {
     return 0;
   }
-  const elapsed = Math.max(0, Math.floor((nowMs - started) / 1e3));
+  const storedElapsed = Number.isFinite(Number(session.timerElapsedSec)) ? Math.max(0, Math.floor(Number(session.timerElapsedSec))) : 0;
+  const rtStart = Number(session.timerElapsedRealtimeAtStart);
+  if (typeof currentElapsedRealtimeMs === "number" && Number.isFinite(currentElapsedRealtimeMs) && currentElapsedRealtimeMs > 0 && Number.isFinite(rtStart) && rtStart > 0 && currentElapsedRealtimeMs >= rtStart) {
+    const baseline = Number.isFinite(Number(session.timerBaselineElapsedSec)) ? Math.max(0, Math.floor(Number(session.timerBaselineElapsedSec))) : 0;
+    const rtElapsed = baseline + Math.max(0, Math.floor((currentElapsedRealtimeMs - rtStart) / 1e3));
+    const elapsed2 = Math.max(storedElapsed, rtElapsed);
+    return Math.max(0, target - elapsed2);
+  }
+  const started = Number(session.timerStartedAt);
+  if ((!Number.isFinite(started) || started <= 0) && storedElapsed <= 0) {
+    return 0;
+  }
+  const lastWall = Number(session.timerLastWallAt);
+  const anchor = Number.isFinite(lastWall) && lastWall > 0 ? Math.max(Number.isFinite(started) && started > 0 ? started : 0, lastWall) : started;
+  const deltaSec = Number.isFinite(anchor) && anchor > 0 && nowMs > anchor ? Math.floor((nowMs - anchor) / 1e3) : 0;
+  const elapsed = Math.max(0, storedElapsed + deltaSec);
   return Math.max(0, target - elapsed);
+}
+function advanceCallTimerProgress(session, nowMs = Date.now(), options) {
+  const storedElapsed = Number.isFinite(Number(session.timerElapsedSec)) ? Math.max(0, Math.floor(Number(session.timerElapsedSec))) : 0;
+  let nextElapsed = storedElapsed;
+  const rtNow = options == null ? void 0 : options.currentElapsedRealtimeMs;
+  const rtStart = Number(session.timerElapsedRealtimeAtStart);
+  if (typeof rtNow === "number" && Number.isFinite(rtNow) && rtNow > 0 && Number.isFinite(rtStart) && rtStart > 0 && rtNow >= rtStart) {
+    const baseline = Number.isFinite(Number(session.timerBaselineElapsedSec)) ? Math.max(0, Math.floor(Number(session.timerBaselineElapsedSec))) : 0;
+    const rtElapsed = baseline + Math.max(0, Math.floor((rtNow - rtStart) / 1e3));
+    nextElapsed = Math.max(nextElapsed, rtElapsed);
+  } else if (typeof (options == null ? void 0 : options.monotonicElapsedSec) === "number" && Number.isFinite(options.monotonicElapsedSec) && options.monotonicElapsedSec >= 0) {
+    nextElapsed = Math.max(nextElapsed, Math.floor(options.monotonicElapsedSec));
+  } else {
+    const started = Number(session.timerStartedAt);
+    const lastWall = Number(session.timerLastWallAt);
+    const anchor = Number.isFinite(lastWall) && lastWall > 0 ? Math.max(Number.isFinite(started) && started > 0 ? started : 0, lastWall) : started;
+    if (Number.isFinite(anchor) && anchor > 0 && nowMs > anchor) {
+      nextElapsed = Math.max(nextElapsed, storedElapsed + Math.floor((nowMs - anchor) / 1e3));
+    }
+  }
+  const prevWall = Number(session.timerLastWallAt) || Number(session.timerStartedAt) || 0;
+  const nextWall = Math.max(prevWall, nowMs);
+  const shouldBindRealtime = typeof rtNow === "number" && Number.isFinite(rtNow) && rtNow > 0 && (!Number.isFinite(rtStart) || rtStart <= 0 || rtNow < rtStart);
+  return {
+    ...session,
+    timerElapsedSec: nextElapsed,
+    timerLastWallAt: nextWall,
+    ...shouldBindRealtime ? {
+      timerElapsedRealtimeAtStart: rtNow,
+      timerBaselineElapsedSec: nextElapsed
+    } : {}
+  };
 }
 function getCallRuntimeMeta() {
   if (typeof localStorage === "undefined") return { ...EMPTY_META };
@@ -29623,10 +29676,20 @@ function getCallRuntimeMeta() {
   }
 }
 function saveCallRuntimeMeta(meta) {
-  if (typeof localStorage === "undefined") return;
-  try {
-    localStorage.setItem(CALL_RUNTIME_META_KEY, JSON.stringify(meta));
-  } catch {
+  const serialized = JSON.stringify(meta);
+  if (typeof localStorage !== "undefined") {
+    try {
+      localStorage.setItem(CALL_RUNTIME_META_KEY, serialized);
+    } catch {
+    }
+  }
+  if (Capacitor.isNativePlatform()) {
+    enqueuePreferencesWrite(
+      () => Preferences.set({
+        key: CALL_RUNTIME_META_KEY,
+        value: serialized
+      })
+    );
   }
 }
 function normalizeActiveSession(raw) {
@@ -29650,6 +29713,10 @@ function normalizeActiveSession(raw) {
     stepStatus,
     ...typeof obj.timerStartedAt === "number" && Number.isFinite(obj.timerStartedAt) ? { timerStartedAt: obj.timerStartedAt } : {},
     ...typeof obj.timerTargetSec === "number" && Number.isFinite(obj.timerTargetSec) ? { timerTargetSec: obj.timerTargetSec } : {},
+    ...typeof obj.timerElapsedSec === "number" && Number.isFinite(obj.timerElapsedSec) && obj.timerElapsedSec >= 0 ? { timerElapsedSec: Math.floor(obj.timerElapsedSec) } : {},
+    ...typeof obj.timerLastWallAt === "number" && Number.isFinite(obj.timerLastWallAt) && obj.timerLastWallAt > 0 ? { timerLastWallAt: obj.timerLastWallAt } : {},
+    ...typeof obj.timerElapsedRealtimeAtStart === "number" && Number.isFinite(obj.timerElapsedRealtimeAtStart) && obj.timerElapsedRealtimeAtStart > 0 ? { timerElapsedRealtimeAtStart: obj.timerElapsedRealtimeAtStart } : {},
+    ...typeof obj.timerBaselineElapsedSec === "number" && Number.isFinite(obj.timerBaselineElapsedSec) && obj.timerBaselineElapsedSec >= 0 ? { timerBaselineElapsedSec: Math.floor(obj.timerBaselineElapsedSec) } : {},
     ...obj.timerExtended === true ? { timerExtended: true } : {},
     ...typeof obj.snoozedUntil === "number" && Number.isFinite(obj.snoozedUntil) ? { snoozedUntil: obj.snoozedUntil } : {},
     ...typeof obj.firedKey === "string" ? { firedKey: obj.firedKey } : {},
@@ -29674,10 +29741,11 @@ function getActiveCallSessionSync() {
   }
 }
 function saveActiveCallSession(session, silent = false) {
+  const serialized = session ? JSON.stringify(session) : null;
   if (typeof localStorage !== "undefined") {
     try {
-      if (session) {
-        localStorage.setItem(ACTIVE_CALL_SESSION_KEY, JSON.stringify(session));
+      if (serialized !== null) {
+        localStorage.setItem(ACTIVE_CALL_SESSION_KEY, serialized);
       } else {
         localStorage.removeItem(ACTIVE_CALL_SESSION_KEY);
       }
@@ -29685,15 +29753,17 @@ function saveActiveCallSession(session, silent = false) {
     }
   }
   if (Capacitor.isNativePlatform()) {
-    if (session) {
-      Preferences.set({
-        key: ACTIVE_CALL_SESSION_KEY,
-        value: JSON.stringify(session)
-      }).catch(() => {
-      });
+    if (serialized !== null) {
+      enqueuePreferencesWrite(
+        () => Preferences.set({
+          key: ACTIVE_CALL_SESSION_KEY,
+          value: serialized
+        })
+      );
     } else {
-      Preferences.remove({ key: ACTIVE_CALL_SESSION_KEY }).catch(() => {
-      });
+      enqueuePreferencesWrite(
+        () => Preferences.remove({ key: ACTIVE_CALL_SESSION_KEY })
+      );
     }
   }
   if (!silent) {
@@ -29701,6 +29771,18 @@ function saveActiveCallSession(session, silent = false) {
   }
 }
 async function loadPersistedActiveCallSession() {
+  if (Capacitor.isNativePlatform()) {
+    try {
+      const localMetaRaw = typeof localStorage !== "undefined" ? localStorage.getItem(CALL_RUNTIME_META_KEY) : null;
+      if (!localMetaRaw) {
+        const metaRes = await Preferences.get({ key: CALL_RUNTIME_META_KEY });
+        if (metaRes.value && typeof localStorage !== "undefined") {
+          localStorage.setItem(CALL_RUNTIME_META_KEY, metaRes.value);
+        }
+      }
+    } catch {
+    }
+  }
   const local = getActiveCallSessionSync();
   if (local) return local;
   if (Capacitor.isNativePlatform()) {
@@ -29857,7 +29939,7 @@ function findDueFiredKeyForScenario(sc, dateStr, _hhmm, nowMin, nowMs, meta, hab
   if (sc.trigger_mode === "morning_on_open") {
     const startMin = isTimeFormatHHmm(sc.time) ? timeToMinutes(sc.time) : 0;
     const morningKey = `morning_${dateStr}`;
-    if (nowMin >= startMin && meta.firedKeysByCallId[sc.id] !== morningKey && meta.completedTodayByCallId[sc.id] !== dateStr) {
+    if (nowMin >= startMin && meta.completedTodayByCallId[sc.id] !== dateStr) {
       return morningKey;
     }
     return null;
@@ -29903,6 +29985,10 @@ function advanceOrClearCallQueue(queue, dateStr, tasks, habits, meta) {
   return null;
 }
 function startManualCallPreview(callId) {
+  const current2 = getActiveCallSessionSync();
+  if (current2 && !current2.isPreview) {
+    return null;
+  }
   const scenario = CallScenarioStore.get(callId);
   if (!scenario || scenario.steps.length === 0) return null;
   const session = {
@@ -29960,10 +30046,10 @@ function snoozeActiveCallSession(minutes) {
     saveActiveCallSession(null);
     return null;
   }
-  if (scenario && !scenario.allow_snooze) {
+  if (!scenario || !scenario.allow_snooze) {
     return null;
   }
-  const snoozeMin = Math.max(1, Math.round(minutes ?? (scenario == null ? void 0 : scenario.snooze_minutes) ?? 10));
+  const snoozeMin = Math.max(1, Math.round(minutes ?? scenario.snooze_minutes ?? 10));
   const snoozedUntil = Date.now() + snoozeMin * 60 * 1e3;
   const meta = getCallRuntimeMeta();
   meta.snoozedUntilByCallId[session.callId] = snoozedUntil;
@@ -29974,6 +30060,9 @@ function snoozeActiveCallSession(minutes) {
     const habits = HabitStore.list();
     const advanced = advanceOrClearCallQueue(nextQueue, session.dateStr, tasks, habits, meta);
     if (advanced) {
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("focusflow-reminders-reschedule"));
+      }
       return { snoozedUntil };
     }
   }
@@ -29983,6 +30072,10 @@ function snoozeActiveCallSession(minutes) {
     snoozedUntil,
     timerStartedAt: void 0,
     timerTargetSec: void 0,
+    timerElapsedSec: void 0,
+    timerLastWallAt: void 0,
+    timerElapsedRealtimeAtStart: void 0,
+    timerBaselineElapsedSec: void 0,
     timerExtended: void 0
   });
   if (typeof window !== "undefined") {
@@ -30002,16 +30095,23 @@ function finishActiveCallSession() {
   delete meta.snoozedUntilByCallId[session.callId];
   const queue = session.queue || [];
   if (queue.length > 0) {
-    return advanceOrClearCallQueue(
+    const next = advanceOrClearCallQueue(
       queue,
       session.dateStr || getGregorianToday(),
       TaskStore.list(),
       HabitStore.list(),
       meta
     );
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("focusflow-reminders-reschedule"));
+    }
+    return next;
   }
   saveCallRuntimeMeta(meta);
   saveActiveCallSession(null);
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("focusflow-reminders-reschedule"));
+  }
   return null;
 }
 function getAllowedViewsForActiveCall(session, scenario) {
@@ -30020,13 +30120,104 @@ function getAllowedViewsForActiveCall(session, scenario) {
   const views = Array.isArray(scenario.allowed_views) ? scenario.allowed_views.filter((v) => typeof v === "string" && v.trim()) : [];
   return views.length > 0 ? views : ["ai", "planner"];
 }
-function HamburgerButton({ open, onClick }) {
+function getProtectedCallIds(session = getActiveCallSessionSync(), nowMs = Date.now()) {
+  const protectedIds = /* @__PURE__ */ new Set();
+  if (session && !session.isPreview) {
+    protectedIds.add(session.callId);
+    if (Array.isArray(session.queue)) {
+      for (const qId of session.queue) {
+        if (qId) protectedIds.add(qId);
+      }
+    }
+  }
+  const meta = getCallRuntimeMeta();
+  for (const [id2, snoozeTs] of Object.entries(meta.snoozedUntilByCallId || {})) {
+    if (typeof snoozeTs === "number" && snoozeTs > nowMs) {
+      protectedIds.add(id2);
+    }
+  }
+  return protectedIds;
+}
+function isCallIdProtectedByActiveSession(callId, session = getActiveCallSessionSync(), nowMs = Date.now()) {
+  if (!callId) return false;
+  return getProtectedCallIds(session, nowMs).has(callId);
+}
+const StayFocusedNative = registerPlugin("StayFocused");
+async function getNativeElapsedRealtimeMs() {
+  if (!isAndroidNativeCallRuntime()) return null;
+  try {
+    const res = await StayFocusedNative.getElapsedRealtimeMs();
+    if (typeof (res == null ? void 0 : res.elapsedMs) === "number" && Number.isFinite(res.elapsedMs) && res.elapsedMs > 0) {
+      return res.elapsedMs;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+async function canDrawOverlaysNative() {
+  if (!isAndroidNativeCallRuntime()) return false;
+  try {
+    const res = await StayFocusedNative.canDrawOverlays();
+    return Boolean(res == null ? void 0 : res.granted);
+  } catch {
+    return false;
+  }
+}
+async function openOverlaySettingsNative() {
+  if (!isAndroidNativeCallRuntime()) return false;
+  try {
+    const res = await StayFocusedNative.openOverlaySettings();
+    return Boolean(res == null ? void 0 : res.opened);
+  } catch {
+    return false;
+  }
+}
+async function bringAppToFrontNative() {
+  if (!isAndroidNativeCallRuntime()) return false;
+  try {
+    const res = await StayFocusedNative.bringAppToFront();
+    return Boolean(res == null ? void 0 : res.launched);
+  } catch {
+    return false;
+  }
+}
+async function startStayFocusedServiceNative(title, body) {
+  if (!isAndroidNativeCallRuntime()) return false;
+  try {
+    const res = await StayFocusedNative.startLock({ title, body });
+    return Boolean(res == null ? void 0 : res.started);
+  } catch {
+    try {
+      const fallback = await StayFocusedNative.startCallForegroundService({ title, body });
+      return Boolean(fallback == null ? void 0 : fallback.started);
+    } catch {
+      return false;
+    }
+  }
+}
+async function stopStayFocusedServiceNative() {
+  if (!isAndroidNativeCallRuntime()) return;
+  try {
+    await StayFocusedNative.stopLock();
+  } catch {
+    try {
+      await StayFocusedNative.stopCallForegroundService();
+    } catch {
+    }
+  }
+}
+function HamburgerButton({ open, onClick, disabled = false }) {
   const { fg, cardBorder } = useThemeStyles();
   return /* @__PURE__ */ jsxRuntimeExports.jsxs(
     "button",
     {
-      onClick,
-      className: "flex h-9 w-9 flex-col items-center justify-center gap-1.5 rounded-xl transition-colors",
+      type: "button",
+      disabled,
+      onClick: () => {
+        if (!disabled) onClick();
+      },
+      className: `flex h-9 w-9 flex-col items-center justify-center gap-1.5 rounded-xl transition-colors ${disabled ? "opacity-40 cursor-not-allowed pointer-events-none" : "cursor-pointer"}`,
       style: {
         border: `1px solid ${cardBorder}`,
         backgroundColor: "rgba(128,128,128,0.08)",
@@ -32067,15 +32258,19 @@ const __iconNode = [
   ["path", { d: "m6 6 12 12", key: "d8bk6v" }]
 ];
 const X = createLucideIcon("x", __iconNode);
-function ThemeToggle() {
+function ThemeToggle({ disabled = false }) {
   const { theme, toggleTheme } = useTheme();
   const { cardBorder } = useThemeStyles();
   const isDark = theme === "dark";
   return /* @__PURE__ */ jsxRuntimeExports.jsxs(
     "button",
     {
-      onClick: toggleTheme,
-      className: "relative flex h-9 w-16 flex-shrink-0 items-center rounded-full px-1 transition-colors",
+      type: "button",
+      disabled,
+      onClick: () => {
+        if (!disabled) toggleTheme();
+      },
+      className: `relative flex h-9 w-16 flex-shrink-0 items-center rounded-full px-1 transition-colors ${disabled ? "opacity-40 cursor-not-allowed pointer-events-none" : "cursor-pointer"}`,
       style: {
         border: `1px solid ${cardBorder}`,
         backgroundColor: "rgba(128,128,128,0.08)",
@@ -32215,9 +32410,14 @@ function usePWAInstall() {
     install
   };
 }
-const PWAInstallButton = () => {
+const PWAInstallButton = ({ disabled = false }) => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = reactExports.useState(false);
+  reactExports.useEffect(() => {
+    if (disabled && showIOSGuide) {
+      setShowIOSGuide(false);
+    }
+  }, [disabled, showIOSGuide]);
   if (isInstalled) {
     return null;
   }
@@ -32225,8 +32425,12 @@ const PWAInstallButton = () => {
     return /* @__PURE__ */ jsxRuntimeExports.jsxs(
       "button",
       {
-        onClick: install,
-        className: "flex items-center gap-1.5 rounded-full bg-gradient-to-r from-amber-500 to-amber-600 px-3 py-1.5 text-[11px] font-bold text-white shadow-sm hover:from-amber-600 hover:to-amber-700 transition active:scale-95 cursor-pointer",
+        type: "button",
+        disabled,
+        onClick: () => {
+          if (!disabled) install();
+        },
+        className: `flex items-center gap-1.5 rounded-full bg-gradient-to-r from-amber-500 to-amber-600 px-3 py-1.5 text-[11px] font-bold text-white shadow-sm transition ${disabled ? "opacity-40 cursor-not-allowed pointer-events-none" : "hover:from-amber-600 hover:to-amber-700 active:scale-95 cursor-pointer"}`,
         title: "نصب اپلیکیشن روی دستگاه",
         children: [
           /* @__PURE__ */ jsxRuntimeExports.jsx(Download, { className: "h-3.5 w-3.5 animate-bounce" }),
@@ -32240,8 +32444,12 @@ const PWAInstallButton = () => {
       /* @__PURE__ */ jsxRuntimeExports.jsxs(
         "button",
         {
-          onClick: () => setShowIOSGuide(true),
-          className: "flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[11px] font-bold text-amber-400 hover:bg-amber-500/20 transition cursor-pointer",
+          type: "button",
+          disabled,
+          onClick: () => {
+            if (!disabled) setShowIOSGuide(true);
+          },
+          className: `flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[11px] font-bold text-amber-400 transition ${disabled ? "opacity-40 cursor-not-allowed pointer-events-none" : "hover:bg-amber-500/20 cursor-pointer"}`,
           title: "نصب در آیفون",
           children: [
             /* @__PURE__ */ jsxRuntimeExports.jsx(Smartphone, { className: "h-3.5 w-3.5" }),
@@ -32249,7 +32457,7 @@ const PWAInstallButton = () => {
           ]
         }
       ),
-      showIOSGuide && /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4", dir: "rtl", children: /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "w-full max-w-sm rounded-2xl bg-[#18181b] border border-zinc-800 p-6 shadow-2xl text-right", children: [
+      showIOSGuide && !disabled && /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4", dir: "rtl", children: /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "w-full max-w-sm rounded-2xl bg-[#18181b] border border-zinc-800 p-6 shadow-2xl text-right", children: [
         /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center justify-between mb-4 border-b border-zinc-800 pb-3", children: [
           /* @__PURE__ */ jsxRuntimeExports.jsxs("h3", { className: "text-sm font-bold text-white flex items-center gap-2", children: [
             /* @__PURE__ */ jsxRuntimeExports.jsx(Smartphone, { className: "h-4 w-4 text-amber-400" }),
@@ -33118,8 +33326,8 @@ async function setupAndroidNotificationChannels() {
     });
     await LocalNotifications.createChannel({
       id: CALL_NOTIFICATION_CHANNEL_ID,
-      name: "تماس‌های صوتی اجباری",
-      description: "کانال اعلان تماس صوتی مرحله‌ای با حداکثر اولویت",
+      name: "تماس‌های صوتی برنامه‌ریزی‌شده",
+      description: "اعلان استاندارد برای شروع تماس زمان‌بندی‌شده هنگام بسته بودن برنامه",
       importance: 5,
       // IMPORTANCE_HIGH (5)
       visibility: 1,
@@ -33366,22 +33574,28 @@ async function syncScheduledCallNotifications() {
     const habits = HabitStore.list();
     const tasks = TaskStore.list();
     const meta = getCallRuntimeMeta();
+    const activeSession = getActiveCallSessionSync();
+    const activeCallId = activeSession && !activeSession.snoozedUntil && !activeSession.isPreview ? activeSession.callId : null;
+    const todayStr = `${now2.getFullYear()}-${String(now2.getMonth() + 1).padStart(2, "0")}-${String(now2.getDate()).padStart(2, "0")}`;
     const toSchedule = [];
     const pad2 = (n) => String(n).padStart(2, "0");
     for (const sc of scenarios) {
+      if (!sc.allow_snooze) continue;
       const snoozeTs = meta.snoozedUntilByCallId[sc.id];
       if (typeof snoozeTs === "number" && snoozeTs > nowMs + 1e4) {
         const snoozeId = CALL_NOTIFICATION_ID_MIN + 35e6 + hashStringToInt(sc.id) % 5e5;
         toSchedule.push({
           id: snoozeId,
           title: `تماس صوتی معوق: ${sc.title}`,
-          body: "زمان تعویق تماس تمام شد؛ برای پاسخ و شروع مراحل وارد برنامه شوید.",
+          body: "زمان تعویق تماس تمام شد؛ برای پاسخ وارد برنامه شوید.",
           schedule: {
             at: new Date(snoozeTs),
             allowWhileIdle: true
           },
           channelId: CALL_NOTIFICATION_CHANNEL_ID,
           sound: "urgent.mp3",
+          ongoing: false,
+          autoCancel: true,
           extra: {
             type: "call_scenario",
             callId: sc.id,
@@ -33401,6 +33615,7 @@ async function syncScheduledCallNotifications() {
       const baseId = CALL_NOTIFICATION_ID_MIN + hashStringToInt(sc.id) % 5e5 * 40;
       if (sc.schedule_type === "specific_date") {
         if (!sc.target_date) continue;
+        if (activeCallId === sc.id && sc.target_date === todayStr) continue;
         const [sy, sm, sd] = sc.target_date.split("-").map(Number);
         if (!sy || !sm || !sd) continue;
         const targetDate = new Date(sy, sm - 1, sd, hours, minutes, 0, 0);
@@ -33413,13 +33628,15 @@ async function syncScheduledCallNotifications() {
         toSchedule.push({
           id: baseId,
           title: `تماس برنامه: ${sc.title}`,
-          body: `${toPersianDigits(sc.steps.length)} مرحله آماده اجرا است.`,
+          body: "زمان شروع تماس صوتی فرا رسیده است.",
           schedule: {
             at: targetDate,
             allowWhileIdle: true
           },
           channelId: CALL_NOTIFICATION_CHANNEL_ID,
           sound: "urgent.mp3",
+          ongoing: false,
+          autoCancel: true,
           extra: {
             type: "call_scenario",
             callId: sc.id,
@@ -33434,6 +33651,7 @@ async function syncScheduledCallNotifications() {
         targetDate.setHours(hours, minutes, 0, 0);
         if (targetDate.getTime() <= nowMs + 15e3) continue;
         const targetDateStr = `${targetDate.getFullYear()}-${pad2(targetDate.getMonth() + 1)}-${pad2(targetDate.getDate())}`;
+        if (dayOffset === 0 && activeCallId === sc.id) continue;
         if (!isCallScheduledForDate(sc, targetDateStr, habits)) continue;
         if (meta.firedKeysByCallId[sc.id] === `${targetDateStr}_${cleanTime}`) continue;
         if (dayOffset === 0) {
@@ -33443,13 +33661,15 @@ async function syncScheduledCallNotifications() {
         toSchedule.push({
           id: baseId + dayOffset,
           title: `تماس برنامه: ${sc.title}`,
-          body: `${toPersianDigits(sc.steps.length)} مرحله آماده اجرا است.`,
+          body: "زمان شروع تماس صوتی فرا رسیده است.",
           schedule: {
             at: targetDate,
             allowWhileIdle: true
           },
           channelId: CALL_NOTIFICATION_CHANNEL_ID,
           sound: "urgent.mp3",
+          ongoing: false,
+          autoCancel: true,
           extra: {
             type: "call_scenario",
             callId: sc.id,
@@ -33474,6 +33694,35 @@ async function syncScheduledCallNotifications() {
     console.warn("Error syncing native call notifications:", err);
   } finally {
     isSyncingCallAlarms = false;
+  }
+}
+const STAY_FOCUSED_FGS_NOTIF_ID = 1949999001;
+const URGENT_RETURN_CALL_NOTIF_ID = CALL_NOTIFICATION_ID_MIN + 4e7;
+async function clearDeliveredCallNotifications(options) {
+  var _a;
+  if (!isAndroidNativeCallRuntime()) return;
+  try {
+    await LocalNotifications.cancel({
+      notifications: [{ id: URGENT_RETURN_CALL_NOTIF_ID }]
+    }).catch(() => {
+    });
+    const delivered = await LocalNotifications.getDeliveredNotifications().catch(() => null);
+    if ((_a = delivered == null ? void 0 : delivered.notifications) == null ? void 0 : _a.length) {
+      const callDelivered = delivered.notifications.filter((n) => {
+        var _a2, _b;
+        if ((options == null ? void 0 : options.includeServiceNotif) && n.id === STAY_FOCUSED_FGS_NOTIF_ID) {
+          return true;
+        }
+        return n.id >= CALL_NOTIFICATION_ID_MIN || ((_a2 = n.data) == null ? void 0 : _a2.type) === "call_scenario" || ((_b = n.extra) == null ? void 0 : _b.type) === "call_scenario";
+      });
+      if (callDelivered.length > 0) {
+        await LocalNotifications.removeDeliveredNotifications({
+          notifications: callDelivered
+        }).catch(() => {
+        });
+      }
+    }
+  } catch {
   }
 }
 async function testWakeupAlarm(seconds = 5) {
@@ -33526,11 +33775,23 @@ function startReminderScheduler() {
   let disposed = false;
   const listenerHandles = [];
   if (isAndroidNativeCallRuntime()) {
+    const bootSession = getActiveCallSessionSync();
+    const hasActiveRealCall = Boolean(
+      bootSession && !bootSession.snoozedUntil && !bootSession.isPreview
+    );
+    void clearDeliveredCallNotifications({ includeServiceNotif: !hasActiveRealCall });
     LocalNotifications.addListener("localNotificationActionPerformed", (action) => {
-      var _a;
-      const extra = (_a = action == null ? void 0 : action.notification) == null ? void 0 : _a.extra;
+      var _a, _b;
+      const extra = ((_a = action == null ? void 0 : action.notification) == null ? void 0 : _a.extra) ?? ((_b = action == null ? void 0 : action.notification) == null ? void 0 : _b.data);
+      const currentSession = getActiveCallSessionSync();
+      const hasBlockingCall = Boolean(currentSession && !currentSession.snoozedUntil);
       if ((extra == null ? void 0 : extra.type) === "call_scenario" && typeof extra.callId === "string") {
         triggerCallFromNotification(extra.callId);
+        void clearDeliveredCallNotifications();
+        return;
+      }
+      if (hasBlockingCall) {
+        return;
       }
     }).then((handle) => {
       if (disposed) {
@@ -33542,9 +33803,16 @@ function startReminderScheduler() {
     }).catch(() => {
     });
     LocalNotifications.addListener("localNotificationReceived", (notification) => {
-      const extra = notification == null ? void 0 : notification.extra;
+      const extra = (notification == null ? void 0 : notification.extra) ?? (notification == null ? void 0 : notification.data);
       if ((extra == null ? void 0 : extra.type) === "call_scenario" && typeof extra.callId === "string") {
         triggerCallFromNotification(extra.callId);
+        if (typeof notification.id === "number") {
+          void LocalNotifications.removeDeliveredNotificationsById({
+            ids: [notification.id]
+          }).catch(() => {
+          });
+        }
+        void clearDeliveredCallNotifications();
       }
     }).then((handle) => {
       if (disposed) {
@@ -33601,20 +33869,35 @@ function startReminderScheduler() {
 function AlarmPermissionGuideModal({ isOpen, onClose }) {
   const { fg, fgMuted, isDark } = useThemeStyles();
   const [exactAlarmGranted, setExactAlarmGranted] = reactExports.useState(true);
+  const [overlayGranted, setOverlayGranted] = reactExports.useState(true);
   const [testing, setTesting] = reactExports.useState(false);
   const [testSuccess, setTestSuccess] = reactExports.useState(false);
   const [countdown, setCountdown] = reactExports.useState(null);
   const isNative = Capacitor.isNativePlatform();
+  const isAndroidNative = isAndroidNativeCallRuntime();
   reactExports.useEffect(() => {
-    if (isOpen) {
+    if (!isOpen) return;
+    const refreshPermissions = () => {
       setupAndroidNotificationChannels();
       checkExactAlarmPermission().then(setExactAlarmGranted);
-    }
-  }, [isOpen]);
+      if (isAndroidNative) {
+        canDrawOverlaysNative().then(setOverlayGranted);
+      }
+    };
+    refreshPermissions();
+    window.addEventListener("focus", refreshPermissions);
+    return () => window.removeEventListener("focus", refreshPermissions);
+  }, [isOpen, isAndroidNative]);
   const handleRequestExactAlarm = async () => {
     await requestExactAlarmPermission();
     setTimeout(() => {
       checkExactAlarmPermission().then(setExactAlarmGranted);
+    }, 2e3);
+  };
+  const handleRequestOverlayPermission = async () => {
+    await openOverlaySettingsNative();
+    setTimeout(() => {
+      canDrawOverlaysNative().then(setOverlayGranted);
     }, 2e3);
   };
   const handleRunTest = async () => {
@@ -33709,6 +33992,41 @@ function AlarmPermissionGuideModal({ isOpen, onClose }) {
                         children: [
                           /* @__PURE__ */ jsxRuntimeExports.jsx(ShieldCheck, { className: "h-4 w-4" }),
                           "باز کردن تنظیمات آلارم در اندروید"
+                        ]
+                      }
+                    )
+                  ]
+                }
+              ),
+              isAndroidNative && /* @__PURE__ */ jsxRuntimeExports.jsxs(
+                "div",
+                {
+                  className: "p-3.5 rounded-xl border space-y-2.5",
+                  style: { backgroundColor: itemBg, borderColor: isDark ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.08)" },
+                  children: [
+                    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center justify-between gap-2", children: [
+                      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center gap-2", children: [
+                        /* @__PURE__ */ jsxRuntimeExports.jsx(ShieldCheck, { className: "h-4 w-4 text-indigo-400 shrink-0" }),
+                        /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "font-bold", style: { color: fg }, children: "مجوز نمایش روی سایر برنامه‌ها (قفل تماس اجباری)" })
+                      ] }),
+                      /* @__PURE__ */ jsxRuntimeExports.jsx(
+                        "span",
+                        {
+                          className: `text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 ${overlayGranted ? "bg-emerald-500/20 text-emerald-400 border border-emerald-500/30" : "bg-amber-500/20 text-amber-400 border border-amber-500/30"}`,
+                          children: overlayGranted ? "فعال" : "نیاز به تایید دستی"
+                        }
+                      )
+                    ] }),
+                    /* @__PURE__ */ jsxRuntimeExports.jsx("p", { style: { color: fgMuted }, children: "اگر وسط تماس صوتی اجباری از برنامه خارج شوید، این مجوز به اندروید اجازه می‌دهد صفحه تماس را فوراً به جلو برگرداند." }),
+                    !overlayGranted && /* @__PURE__ */ jsxRuntimeExports.jsxs(
+                      "button",
+                      {
+                        type: "button",
+                        onClick: () => void handleRequestOverlayPermission(),
+                        className: "w-full py-2 px-3 rounded-lg bg-indigo-500 hover:bg-indigo-600 text-white font-bold transition-colors cursor-pointer flex items-center justify-center gap-1.5",
+                        children: [
+                          /* @__PURE__ */ jsxRuntimeExports.jsx(ShieldCheck, { className: "h-4 w-4" }),
+                          "باز کردن تنظیمات نمایش روی سایر برنامه‌ها"
                         ]
                       }
                     )
@@ -33911,7 +34229,13 @@ const VIEW_TITLES = {
 function isMainNavId(value2) {
   return MAIN_NAV_IDS.includes(value2);
 }
-function TopBar({ view, menuOpen, onMenuToggle }) {
+function TopBar({
+  view,
+  menuOpen,
+  onMenuToggle,
+  callLocked = false,
+  modalCallLocked = false
+}) {
   const { isDark, headerBg, fg, fgMuted, cardBorder } = useThemeStyles();
   const [syncStatus, setSyncStatus] = reactExports.useState(() => syncManager.getStatus());
   const [queueCount, setQueueCount] = reactExports.useState(() => offlineQueue.getPendingCount());
@@ -33921,6 +34245,12 @@ function TopBar({ view, menuOpen, onMenuToggle }) {
   const [showDriftDialog, setShowDriftDialog] = reactExports.useState(false);
   const [showAlarmGuide, setShowAlarmGuide] = reactExports.useState(false);
   const [taharatStatus, setTaharatStatus] = reactExports.useState(() => TaharatStore.getCurrentStatus());
+  reactExports.useEffect(() => {
+    if (callLocked) {
+      setShowDriftDialog(false);
+      setShowAlarmGuide(false);
+    }
+  }, [callLocked]);
   reactExports.useEffect(() => {
     const handleStatusChange = (e) => {
       const customEvent = e;
@@ -33986,7 +34316,7 @@ function TopBar({ view, menuOpen, onMenuToggle }) {
       children: [
         /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "mx-auto flex max-w-5xl items-center justify-between gap-2 px-3 sm:px-4 py-3", children: [
           /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center gap-3", children: [
-            /* @__PURE__ */ jsxRuntimeExports.jsx(HamburgerButton, { open: menuOpen, onClick: onMenuToggle }),
+            /* @__PURE__ */ jsxRuntimeExports.jsx(HamburgerButton, { open: menuOpen, onClick: onMenuToggle, disabled: modalCallLocked }),
             /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "hidden flex-col sm:flex", children: [
               /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "text-sm font-bold leading-tight tracking-tight", style: { color: fg }, children: todayShamsi() }),
               /* @__PURE__ */ jsxRuntimeExports.jsx(
@@ -34013,9 +34343,12 @@ function TopBar({ view, menuOpen, onMenuToggle }) {
               "button",
               {
                 type: "button",
-                onClick: () => setShowDriftDialog(true),
-                className: "flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-500/15 border border-rose-500/30 text-rose-400 text-[10px] font-bold cursor-pointer transition-all hover:bg-rose-500/25 animate-pulse",
-                title: `هشدار: ساعت سیستم شما حدود ${toPersianDigits(Math.abs(timeStatus.driftMinutes))} دقیقه اختلاف دارد`,
+                disabled: callLocked,
+                onClick: () => {
+                  if (!callLocked) setShowDriftDialog(true);
+                },
+                className: `flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-500/15 border border-rose-500/30 text-rose-400 text-[10px] font-bold transition-all ${callLocked ? "opacity-40 cursor-not-allowed pointer-events-none" : "cursor-pointer hover:bg-rose-500/25 animate-pulse"}`,
+                title: callLocked ? "در حین تماس قفل است" : `هشدار: ساعت سیستم شما حدود ${toPersianDigits(Math.abs(timeStatus.driftMinutes))} دقیقه اختلاف دارد`,
                 children: [
                   /* @__PURE__ */ jsxRuntimeExports.jsx(TriangleAlert, { className: "h-3 w-3 text-rose-400 flex-shrink-0" }),
                   /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { children: [
@@ -34029,13 +34362,17 @@ function TopBar({ view, menuOpen, onMenuToggle }) {
           ] }),
           /* @__PURE__ */ jsxRuntimeExports.jsx("h1", { className: "text-base font-semibold hidden md:block", style: { color: fg }, children: VIEW_TITLES[view] || "بهره‌وری" }),
           /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center gap-1.5 sm:gap-2.5", children: [
-            /* @__PURE__ */ jsxRuntimeExports.jsx(PWAInstallButton, {}),
+            /* @__PURE__ */ jsxRuntimeExports.jsx(PWAInstallButton, { disabled: callLocked }),
             /* @__PURE__ */ jsxRuntimeExports.jsx(
               "button",
               {
-                onClick: handleManualSync,
-                title: "همگام‌سازی دستی با لپ‌تاپ",
-                className: "flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-[11px] font-bold border transition-all duration-200 hover:bg-white/5 active:scale-95 cursor-pointer",
+                type: "button",
+                disabled: callLocked,
+                onClick: () => {
+                  if (!callLocked) void handleManualSync();
+                },
+                title: callLocked ? "در حین تماس قفل است" : "همگام‌سازی دستی با لپ‌تاپ",
+                className: `flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-[11px] font-bold border transition-all duration-200 ${callLocked ? "opacity-40 cursor-not-allowed pointer-events-none" : "hover:bg-white/5 active:scale-95 cursor-pointer"}`,
                 style: { borderColor: cardBorder },
                 children: justSynced ? /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
                   /* @__PURE__ */ jsxRuntimeExports.jsx(Check, { className: "h-3.5 w-3.5 text-emerald-400" }),
@@ -34070,16 +34407,20 @@ function TopBar({ view, menuOpen, onMenuToggle }) {
             /* @__PURE__ */ jsxRuntimeExports.jsx(
               "button",
               {
-                onClick: () => setShowAlarmGuide(true),
-                title: "تنظیمات بیدارباش دقیق و تست زنگ ۵ ثانیه‌ای (مانند اذان‌گو)",
-                className: "flex items-center justify-center h-8 w-8 rounded-full border transition-all duration-200 hover:bg-white/10 active:scale-95 cursor-pointer text-amber-400 bg-amber-500/10 border-amber-500/30",
+                type: "button",
+                disabled: callLocked,
+                onClick: () => {
+                  if (!callLocked) setShowAlarmGuide(true);
+                },
+                title: callLocked ? "در حین تماس قفل است" : "تنظیمات بیدارباش دقیق و تست زنگ ۵ ثانیه‌ای (مانند اذان‌گو)",
+                className: `flex items-center justify-center h-8 w-8 rounded-full border transition-all duration-200 text-amber-400 bg-amber-500/10 border-amber-500/30 ${callLocked ? "opacity-40 cursor-not-allowed pointer-events-none" : "hover:bg-white/10 active:scale-95 cursor-pointer"}`,
                 children: /* @__PURE__ */ jsxRuntimeExports.jsx(BellRing, { className: "h-3.5 w-3.5" })
               }
             ),
-            /* @__PURE__ */ jsxRuntimeExports.jsx(ThemeToggle, {})
+            /* @__PURE__ */ jsxRuntimeExports.jsx(ThemeToggle, { disabled: callLocked })
           ] })
         ] }),
-        showDriftDialog && /* @__PURE__ */ jsxRuntimeExports.jsx(
+        showDriftDialog && !callLocked && /* @__PURE__ */ jsxRuntimeExports.jsx(
           "div",
           {
             className: "fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm",
@@ -34149,7 +34490,7 @@ function TopBar({ view, menuOpen, onMenuToggle }) {
         /* @__PURE__ */ jsxRuntimeExports.jsx(
           AlarmPermissionGuideModal,
           {
-            isOpen: showAlarmGuide,
+            isOpen: showAlarmGuide && !callLocked,
             onClose: () => setShowAlarmGuide(false)
           }
         )
@@ -34346,7 +34687,9 @@ function Sidebar({
   onViewChange,
   onClose,
   onOpenBackup,
-  allowedViewsLocked
+  allowedViewsLocked,
+  isCallActive = false,
+  modalCallLocked = false
 }) {
   const { isDark, sidebarBg, fg, fgMuted, cardBorder } = useThemeStyles();
   const [showConfirm, setShowConfirm] = reactExports.useState(false);
@@ -34359,6 +34702,7 @@ function Sidebar({
   });
   const [taharatStatus, setTaharatStatus] = reactExports.useState(() => TaharatStore.getCurrentStatus());
   const isLockActive = Array.isArray(allowedViewsLocked);
+  const isGlobalControlsLocked = isLockActive || isCallActive || modalCallLocked;
   reactExports.useEffect(() => {
     const syncAppSettings = () => setVisibleNavItems(AppSettingsService.getVisibleNavItems());
     const syncSafeMode = () => setSafeMode(localStorage.getItem("focusflow_safe_mode") !== "false");
@@ -34384,10 +34728,10 @@ function Sidebar({
     };
   }, []);
   reactExports.useEffect(() => {
-    if (!open) {
+    if (!open || isGlobalControlsLocked) {
       setShowConfirm(false);
     }
-  }, [open]);
+  }, [open, isGlobalControlsLocked]);
   reactExports.useEffect(() => {
     if (!showConfirm) {
       setDeleteCountdown(5);
@@ -34405,6 +34749,7 @@ function Sidebar({
     return () => clearInterval(interval);
   }, [showConfirm]);
   const handleSelect = (id2) => {
+    if (modalCallLocked) return;
     if (isLockActive && !allowedViewsLocked.includes(id2)) {
       return;
     }
@@ -34412,6 +34757,7 @@ function Sidebar({
     onClose();
   };
   const toggleSafeMode = () => {
+    if (isGlobalControlsLocked) return;
     const newVal = !safeMode;
     setSafeMode(newVal);
     localStorage.setItem("focusflow_safe_mode", String(newVal));
@@ -34454,7 +34800,7 @@ function Sidebar({
                 ] }),
                 /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center gap-1.5", children: [
                   (() => {
-                    const isSettingsLocked = isLockActive && !allowedViewsLocked.includes("settings");
+                    const isSettingsLocked = modalCallLocked || isLockActive && !allowedViewsLocked.includes("settings");
                     return /* @__PURE__ */ jsxRuntimeExports.jsx(
                       "button",
                       {
@@ -34464,7 +34810,7 @@ function Sidebar({
                         title: isSettingsLocked ? "در حین تماس قفل است" : "تنظیمات",
                         "aria-label": "تنظیمات",
                         "data-testid": "sidebar-settings-button",
-                        className: `flex h-8 w-8 items-center justify-center rounded-lg transition-colors ${isSettingsLocked ? "opacity-40 cursor-not-allowed" : "hover:bg-white/10 cursor-pointer"}`,
+                        className: `flex h-8 w-8 items-center justify-center rounded-lg transition-colors ${isSettingsLocked ? "opacity-40 cursor-not-allowed pointer-events-none" : "hover:bg-white/10 cursor-pointer"}`,
                         style: view === "settings" ? { backgroundColor: "#6366f1", border: "1px solid #6366f1", color: "#ffffff" } : { border: `1px solid ${cardBorder}`, color: fgMuted },
                         children: isSettingsLocked ? /* @__PURE__ */ jsxRuntimeExports.jsx(Lock, { className: "h-3.5 w-3.5" }) : /* @__PURE__ */ jsxRuntimeExports.jsx(Settings, { className: "h-4 w-4" })
                       }
@@ -34488,7 +34834,7 @@ function Sidebar({
           /* @__PURE__ */ jsxRuntimeExports.jsx("nav", { className: "flex-1 space-y-1 p-4 overflow-y-auto", children: visibleNavItems.map(({ id: id2, label, icon: Icon2 }, i) => {
             const isActive2 = view === id2;
             const isJanabatItem = id2 === "taharat" && taharatStatus === "janabat";
-            const isLocked = isLockActive && !allowedViewsLocked.includes(id2);
+            const isLocked = modalCallLocked || isLockActive && !allowedViewsLocked.includes(id2);
             return /* @__PURE__ */ jsxRuntimeExports.jsxs(
               motion.button,
               {
@@ -34567,37 +34913,66 @@ function Sidebar({
             );
           }) }),
           /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "p-4 space-y-3", style: { borderTop: `1px solid ${cardBorder}` }, children: [
-            /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center justify-between rounded-xl p-3", style: { border: `1px solid ${cardBorder}`, backgroundColor: "rgba(99,102,241,0.05)" }, children: [
-              /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center gap-2", children: [
-                safeMode ? /* @__PURE__ */ jsxRuntimeExports.jsx(ShieldCheck, { className: "h-4 w-4 text-emerald-400" }) : /* @__PURE__ */ jsxRuntimeExports.jsx(ShieldAlert, { className: "h-4 w-4 text-rose-400" }),
-                /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "text-xs font-semibold", style: { color: fg }, children: "حالت اطمینان (حذف امن)" })
-              ] }),
-              /* @__PURE__ */ jsxRuntimeExports.jsx("button", { onClick: toggleSafeMode, className: "relative inline-flex h-5 w-10 items-center rounded-full transition-colors cursor-pointer", style: { backgroundColor: safeMode ? "#10b981" : "rgba(128,128,128,0.3)" }, children: /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "h-3.5 w-3.5 rounded-full bg-white transition-transform duration-200", style: { transform: safeMode ? "translateX(-21px)" : "translateX(-4px)" } }) })
-            ] }),
+            /* @__PURE__ */ jsxRuntimeExports.jsxs(
+              "div",
+              {
+                className: `flex items-center justify-between rounded-xl p-3 ${isGlobalControlsLocked ? "opacity-45" : ""}`,
+                style: { border: `1px solid ${cardBorder}`, backgroundColor: "rgba(99,102,241,0.05)" },
+                children: [
+                  /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center gap-2", children: [
+                    safeMode ? /* @__PURE__ */ jsxRuntimeExports.jsx(ShieldCheck, { className: "h-4 w-4 text-emerald-400" }) : /* @__PURE__ */ jsxRuntimeExports.jsx(ShieldAlert, { className: "h-4 w-4 text-rose-400" }),
+                    /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "text-xs font-semibold", style: { color: fg }, children: "حالت اطمینان (حذف امن)" })
+                  ] }),
+                  /* @__PURE__ */ jsxRuntimeExports.jsx(
+                    "button",
+                    {
+                      type: "button",
+                      disabled: isGlobalControlsLocked,
+                      title: isGlobalControlsLocked ? "در حین تماس قفل است" : void 0,
+                      onClick: toggleSafeMode,
+                      className: `relative inline-flex h-5 w-10 items-center rounded-full transition-colors ${isGlobalControlsLocked ? "cursor-not-allowed pointer-events-none" : "cursor-pointer"}`,
+                      style: { backgroundColor: safeMode ? "#10b981" : "rgba(128,128,128,0.3)" },
+                      children: /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "h-3.5 w-3.5 rounded-full bg-white transition-transform duration-200", style: { transform: safeMode ? "translateX(-21px)" : "translateX(-4px)" } })
+                    }
+                  )
+                ]
+              }
+            ),
             /* @__PURE__ */ jsxRuntimeExports.jsxs(
               "button",
               {
+                type: "button",
+                disabled: isGlobalControlsLocked,
+                title: isGlobalControlsLocked ? "در حین تماس قفل است" : void 0,
                 onClick: () => {
+                  if (isGlobalControlsLocked) return;
                   onOpenBackup();
                   onClose();
                 },
-                className: "flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-xs font-semibold transition-all hover:bg-white/5 cursor-pointer border",
+                className: `flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-xs font-semibold transition-all border ${isGlobalControlsLocked ? "opacity-40 cursor-not-allowed pointer-events-none" : "hover:bg-white/5 cursor-pointer"}`,
                 style: { borderColor: cardBorder, color: fg },
                 children: [
                   /* @__PURE__ */ jsxRuntimeExports.jsx(Database, { className: "h-4 w-4 text-amber-500" }),
-                  /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "flex-1 text-right", children: "پشتیبان‌گیری و انتقال اطلاعات" })
+                  /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "flex-1 text-right", children: "پشتیبان‌گیری و انتقال اطلاعات" }),
+                  isGlobalControlsLocked && /* @__PURE__ */ jsxRuntimeExports.jsx(Lock, { className: "h-3.5 w-3.5 shrink-0 opacity-75" })
                 ]
               }
             ),
             !showConfirm ? /* @__PURE__ */ jsxRuntimeExports.jsxs(
               "button",
               {
-                className: "flex w-full items-center gap-3 rounded-xl px-4 py-2 text-xs font-semibold transition-colors hover:bg-rose-500/10",
+                type: "button",
+                disabled: isGlobalControlsLocked,
+                title: isGlobalControlsLocked ? "در حین تماس قفل است" : void 0,
+                className: `flex w-full items-center gap-3 rounded-xl px-4 py-2 text-xs font-semibold transition-colors ${isGlobalControlsLocked ? "opacity-40 cursor-not-allowed pointer-events-none" : "hover:bg-rose-500/10 cursor-pointer"}`,
                 style: { color: "#f87171" },
-                onClick: () => setShowConfirm(true),
+                onClick: () => {
+                  if (!isGlobalControlsLocked) setShowConfirm(true);
+                },
                 children: [
                   /* @__PURE__ */ jsxRuntimeExports.jsx(LogOut, { className: "h-4 w-4" }),
-                  /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: "پاک کردن داده‌ها" })
+                  /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "flex-1 text-right", children: "پاک کردن داده‌ها" }),
+                  isGlobalControlsLocked && /* @__PURE__ */ jsxRuntimeExports.jsx(Lock, { className: "h-3.5 w-3.5 shrink-0 opacity-75" })
                 ]
               }
             ) : /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "rounded-xl border border-rose-500/20 bg-rose-500/5 p-3 text-center space-y-3", children: [
@@ -34646,7 +35021,10 @@ function Sidebar({
                 )
               ] })
             ] }),
-            /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "pt-1 text-center text-[11px] select-none", style: { color: fgMuted }, children: /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: "نسخه ۸.۰.۵" }) })
+            /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "pt-1 text-center text-[11px] select-none", style: { color: fgMuted }, children: /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { children: [
+              "نسخه ",
+              APP_VERSION_FA
+            ] }) })
           ] })
         ]
       }
@@ -94627,7 +95005,9 @@ const CATEGORIES = [
       "تماس",
       "زنگ",
       "شیائومی",
-      "صدای لوکال"
+      "صدای لوکال",
+      "نمایش روی سایر برنامه",
+      "تماس اجباری"
     ]
   },
   {
@@ -94852,6 +95232,8 @@ function SettingsView({ onNavigateView, onOpenBackup }) {
   const [clearingDeleted, setClearingDeleted] = reactExports.useState(false);
   const [clearDeletedFeedback, setClearDeletedFeedback] = reactExports.useState(null);
   const [isTestingCallRingtone, setIsTestingCallRingtone] = reactExports.useState(false);
+  const isAndroidNative = isAndroidNativeCallRuntime();
+  const [overlayGranted, setOverlayGranted] = reactExports.useState(true);
   const [orderedIds, setOrderedIds] = reactExports.useState(
     () => appSettings.menuOrder
   );
@@ -94928,10 +95310,24 @@ function SettingsView({ onNavigateView, onOpenBackup }) {
     }
   }, [activeCategory, isTestingCallRingtone]);
   reactExports.useEffect(() => {
+    if (!isAndroidNative) return;
+    const refreshOverlay = () => {
+      canDrawOverlaysNative().then(setOverlayGranted);
+    };
+    refreshOverlay();
+    window.addEventListener("focus", refreshOverlay);
     return () => {
+      window.removeEventListener("focus", refreshOverlay);
       stopCallRingtone();
     };
-  }, []);
+  }, [isAndroidNative]);
+  reactExports.useEffect(() => {
+    if (!isAndroidNative) {
+      return () => {
+        stopCallRingtone();
+      };
+    }
+  }, [isAndroidNative]);
   const orderedNavItems = reactExports.useMemo(
     () => AppSettingsService.getOrderedNavItems(),
     [appSettings]
@@ -96012,6 +96408,51 @@ function SettingsView({ onNavigateView, onOpenBackup }) {
                         opt.id
                       );
                     }) })
+                  ]
+                }
+              ),
+              isAndroidNative && /* @__PURE__ */ jsxRuntimeExports.jsxs(
+                "section",
+                {
+                  className: "rounded-lg border p-4 sm:p-5 space-y-3",
+                  style: {
+                    backgroundColor: groupSurface,
+                    borderColor: windowBorder
+                  },
+                  children: [
+                    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex flex-wrap items-center justify-between gap-2", children: [
+                      /* @__PURE__ */ jsxRuntimeExports.jsxs("h3", { className: "text-sm font-bold flex items-center gap-2", style: { color: fg }, children: [
+                        /* @__PURE__ */ jsxRuntimeExports.jsx(ShieldCheck, { className: "h-4 w-4", style: { color: accentBlue } }),
+                        /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: "قفل تماس اجباری و بازگشت خودکار (نمایش روی سایر برنامه‌ها)" })
+                      ] }),
+                      /* @__PURE__ */ jsxRuntimeExports.jsx(
+                        "span",
+                        {
+                          className: `text-[11px] font-bold px-2.5 py-0.5 rounded-full ${overlayGranted ? "bg-emerald-500/15 text-emerald-400 border border-emerald-500/30" : "bg-amber-500/15 text-amber-400 border border-amber-500/30"}`,
+                          children: overlayGranted ? "فعال" : "نیاز به تایید دستی"
+                        }
+                      )
+                    ] }),
+                    /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-xs leading-relaxed", style: { color: fgMuted }, children: "در صورت خروج از برنامه هنگام تماس صوتی اجباری، اندروید با این مجوز می‌تواند صفحه تماس را به جلو برگرداند و سرویس پایدار نگه دارد." }),
+                    /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "flex flex-wrap items-center gap-2", children: /* @__PURE__ */ jsxRuntimeExports.jsxs(
+                      "button",
+                      {
+                        type: "button",
+                        onClick: () => {
+                          void openOverlaySettingsNative().then(() => {
+                            setTimeout(() => {
+                              canDrawOverlaysNative().then(setOverlayGranted);
+                            }, 2e3);
+                          });
+                        },
+                        className: "inline-flex items-center gap-1.5 rounded-md px-3.5 py-2 text-xs font-bold text-white transition-colors cursor-pointer",
+                        style: { backgroundColor: activeNavBg },
+                        children: [
+                          /* @__PURE__ */ jsxRuntimeExports.jsx(ShieldCheck, { className: "h-3.5 w-3.5" }),
+                          /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: overlayGranted ? "بررسی تنظیمات مجوز در اندروید" : "فعال‌سازی مجوز نمایش روی سایر برنامه‌ها" })
+                        ]
+                      }
+                    ) })
                   ]
                 }
               )
@@ -97131,6 +97572,10 @@ function CallsView() {
     () => AppSettingsService.get().callRingtoneMode
   );
   const [isTestingRingtone, setIsTestingRingtone] = reactExports.useState(false);
+  const [activeCallSession, setActiveCallSession] = reactExports.useState(
+    () => getActiveCallSessionSync()
+  );
+  const [overlayGranted, setOverlayGranted] = reactExports.useState(true);
   const [isEditorOpen, setIsEditorOpen] = reactExports.useState(false);
   const [draft, setDraft] = reactExports.useState(() => createEmptyFormDraft());
   const [formError, setFormError] = reactExports.useState(null);
@@ -97164,10 +97609,25 @@ function CallsView() {
   }, [refreshAudioStatuses]);
   reactExports.useEffect(() => {
     reloadAll();
-    const onRefresh = () => reloadAll();
+    const onRefresh = () => {
+      reloadAll();
+      setActiveCallSession(getActiveCallSessionSync());
+    };
+    const onActiveCallChanged = (e) => {
+      const next = e.detail ?? getActiveCallSessionSync();
+      setActiveCallSession(next);
+    };
     const syncRingtoneSetting = () => {
       setCallRingtoneMode(AppSettingsService.get().callRingtoneMode);
     };
+    const refreshOverlay = () => {
+      if (isAndroidNative) {
+        canDrawOverlaysNative().then(setOverlayGranted);
+      }
+    };
+    refreshOverlay();
+    window.addEventListener("focus", refreshOverlay);
+    window.addEventListener(ACTIVE_CALL_CHANGED_EVENT, onActiveCallChanged);
     window.addEventListener("focusflow-data-changed", onRefresh);
     window.addEventListener("focusflow-db-synced", onRefresh);
     window.addEventListener("tasks-updated", onRefresh);
@@ -97176,6 +97636,8 @@ function CallsView() {
     window.addEventListener("focusflow-db-synced", syncRingtoneSetting);
     window.addEventListener("focusflow-data-changed", syncRingtoneSetting);
     return () => {
+      window.removeEventListener("focus", refreshOverlay);
+      window.removeEventListener(ACTIVE_CALL_CHANGED_EVENT, onActiveCallChanged);
       window.removeEventListener("focusflow-data-changed", onRefresh);
       window.removeEventListener("focusflow-db-synced", onRefresh);
       window.removeEventListener("tasks-updated", onRefresh);
@@ -97184,7 +97646,7 @@ function CallsView() {
       window.removeEventListener("focusflow-db-synced", syncRingtoneSetting);
       window.removeEventListener("focusflow-data-changed", syncRingtoneSetting);
     };
-  }, [reloadAll]);
+  }, [reloadAll, isAndroidNative]);
   const stopPreviewPlayback = reactExports.useCallback(() => {
     if (previewAudioElRef.current) {
       try {
@@ -97255,6 +97717,9 @@ function CallsView() {
     setIsEditorOpen(true);
   };
   const openEditEditor = (sc) => {
+    if (isCallIdProtectedByActiveSession(sc.id)) {
+      return;
+    }
     cancelActiveRecording();
     stopPreviewPlayback();
     uncommittedAudioRefsRef.current.clear();
@@ -97284,12 +97749,21 @@ function CallsView() {
     setAudioError(null);
   };
   const handleToggleScenarioEnabled = (sc) => {
+    if (isCallIdProtectedByActiveSession(sc.id)) {
+      return;
+    }
     CallScenarioStore.update(sc.id, { enabled: !sc.enabled });
     reloadAll();
     window.dispatchEvent(new CustomEvent("focusflow-reminders-reschedule"));
   };
   const handleDeleteScenario = (sc) => {
+    if (isCallIdProtectedByActiveSession(sc.id)) {
+      return;
+    }
     confirmAndDelete(`سناریوی تماس: ${sc.title}`, () => {
+      if (isCallIdProtectedByActiveSession(sc.id)) {
+        return;
+      }
       const refsToCheck = [];
       if (sc.ringtone_local_ref) refsToCheck.push(sc.ringtone_local_ref);
       for (const st of sc.steps) {
@@ -97467,6 +97941,10 @@ function CallsView() {
     setFormError(null);
     cancelActiveRecording();
     stopPreviewPlayback();
+    if (draft.editingId && isCallIdProtectedByActiveSession(draft.editingId)) {
+      setFormError("این تماس در حال اجرا یا در صف/تعویق است و امکان ویرایش آن تا پایان تماس وجود ندارد.");
+      return;
+    }
     const title = draft.title.trim();
     if (!title) {
       setFormError("عنوان سناریوی تماس را وارد کنید.");
@@ -97601,6 +98079,33 @@ function CallsView() {
         ]
       }
     ),
+    isAndroidNative && !overlayGranted && /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "rounded-2xl border border-amber-500/40 bg-amber-500/10 p-4 flex flex-wrap items-center justify-between gap-3 text-xs leading-relaxed", children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-start gap-3 min-w-0 flex-1", children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsx(ShieldCheck, { className: "h-5 w-5 text-amber-400 shrink-0 mt-0.5" }),
+        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-1", children: [
+          /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "font-bold text-amber-300", children: "مجوز «نمایش روی سایر برنامه‌ها» غیرفعال است" }),
+          /* @__PURE__ */ jsxRuntimeExports.jsx("p", { style: { color: fgMuted }, children: "برای جلوگیری از خروج و دور زدن تماس صوتی اجباری در اندروید، این مجوز را در تنظیمات گوشی روشن کنید." })
+        ] })
+      ] }),
+      /* @__PURE__ */ jsxRuntimeExports.jsxs(
+        "button",
+        {
+          type: "button",
+          onClick: () => {
+            void openOverlaySettingsNative().then(() => {
+              setTimeout(() => {
+                canDrawOverlaysNative().then(setOverlayGranted);
+              }, 2e3);
+            });
+          },
+          className: "inline-flex items-center gap-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 px-3.5 py-2 text-xs font-bold text-black transition-colors cursor-pointer shrink-0",
+          children: [
+            /* @__PURE__ */ jsxRuntimeExports.jsx(ShieldCheck, { className: "h-4 w-4" }),
+            /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: "فعال‌سازی مجوز" })
+          ]
+        }
+      )
+    ] }),
     /* @__PURE__ */ jsxRuntimeExports.jsxs(
       "div",
       {
@@ -98346,6 +98851,8 @@ function CallsView() {
       const ringtoneMissing = Boolean(
         sc.ringtone_local_ref && audioStatusByRef[sc.ringtone_local_ref] === false
       );
+      const isProtectedCall = isCallIdProtectedByActiveSession(sc.id, activeCallSession);
+      const hasRealActiveCall = Boolean(activeCallSession && !activeCallSession.isPreview);
       return /* @__PURE__ */ jsxRuntimeExports.jsxs(
         motion.div,
         {
@@ -98364,9 +98871,11 @@ function CallsView() {
                     "button",
                     {
                       type: "button",
+                      disabled: isProtectedCall,
                       onClick: () => handleToggleScenarioEnabled(sc),
                       "aria-label": sc.enabled ? "غیرفعال کردن تماس" : "فعال کردن تماس",
-                      className: "relative inline-flex h-5 w-10 shrink-0 items-center rounded-full transition-colors cursor-pointer",
+                      title: isProtectedCall ? "تماس در حال اجرا یا در صف/تعویق قابل تغییر نیست" : void 0,
+                      className: `relative inline-flex h-5 w-10 shrink-0 items-center rounded-full transition-colors ${isProtectedCall ? "opacity-45 cursor-not-allowed" : "cursor-pointer"}`,
                       style: {
                         backgroundColor: sc.enabled ? "#6366f1" : "rgba(128,128,128,0.35)"
                       },
@@ -98381,7 +98890,11 @@ function CallsView() {
                       )
                     }
                   ),
-                  /* @__PURE__ */ jsxRuntimeExports.jsx("h3", { className: "text-base font-extrabold truncate", style: { color: fg }, children: sc.title })
+                  /* @__PURE__ */ jsxRuntimeExports.jsx("h3", { className: "text-base font-extrabold truncate", style: { color: fg }, children: sc.title }),
+                  isProtectedCall && /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { className: "inline-flex items-center gap-1 rounded-md border border-indigo-500/40 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-bold text-indigo-300", children: [
+                    /* @__PURE__ */ jsxRuntimeExports.jsx(Lock, { className: "h-3 w-3" }),
+                    /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: "در حال اجرا (قفل)" })
+                  ] })
                 ] }),
                 /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex flex-wrap items-center gap-x-4 gap-y-1 text-xs tabular-nums", style: { color: fgMuted }, children: [
                   /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { className: "inline-flex items-center gap-1", children: [
@@ -98410,8 +98923,10 @@ function CallsView() {
                   "button",
                   {
                     type: "button",
+                    disabled: hasRealActiveCall,
                     onClick: () => startManualCallPreview(sc.id),
-                    className: "inline-flex items-center gap-1.5 rounded-xl bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/40 px-3 py-1.5 text-xs font-bold text-indigo-300 transition-colors cursor-pointer",
+                    title: hasRealActiveCall ? "در زمان اجرای تماس واقعی امکان شروع پیش‌نمایش وجود ندارد" : void 0,
+                    className: `inline-flex items-center gap-1.5 rounded-xl bg-indigo-600/20 border border-indigo-500/40 px-3 py-1.5 text-xs font-bold text-indigo-300 transition-colors ${hasRealActiveCall ? "opacity-40 cursor-not-allowed pointer-events-none" : "hover:bg-indigo-600/30 cursor-pointer"}`,
                     children: [
                       /* @__PURE__ */ jsxRuntimeExports.jsx(Play, { className: "h-3.5 w-3.5" }),
                       /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: "پیش‌نمایش تست" })
@@ -98422,8 +98937,10 @@ function CallsView() {
                   "button",
                   {
                     type: "button",
+                    disabled: isProtectedCall,
                     onClick: () => openEditEditor(sc),
-                    className: "inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold hover:bg-white/5 transition-colors cursor-pointer",
+                    title: isProtectedCall ? "تماس در حال اجرا یا در صف/تعویق قابل ویرایش نیست" : void 0,
+                    className: `inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors ${isProtectedCall ? "opacity-40 cursor-not-allowed pointer-events-none" : "hover:bg-white/5 cursor-pointer"}`,
                     style: { borderColor: cardBorder, color: fg },
                     children: [
                       /* @__PURE__ */ jsxRuntimeExports.jsx(PenLine, { className: "h-3.5 w-3.5" }),
@@ -98435,8 +98952,10 @@ function CallsView() {
                   "button",
                   {
                     type: "button",
+                    disabled: isProtectedCall,
                     onClick: () => handleDeleteScenario(sc),
-                    className: "inline-flex items-center gap-1 rounded-xl border border-rose-500/30 px-2.5 py-1.5 text-xs font-semibold text-rose-400 hover:bg-rose-500/10 transition-colors cursor-pointer",
+                    title: isProtectedCall ? "تماس در حال اجرا یا در صف/تعویق قابل حذف نیست" : void 0,
+                    className: `inline-flex items-center gap-1 rounded-xl border border-rose-500/30 px-2.5 py-1.5 text-xs font-semibold text-rose-400 transition-colors ${isProtectedCall ? "opacity-40 cursor-not-allowed pointer-events-none" : "hover:bg-rose-500/10 cursor-pointer"}`,
                     children: [
                       /* @__PURE__ */ jsxRuntimeExports.jsx(Trash2, { className: "h-3.5 w-3.5" }),
                       /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: "حذف" })
@@ -101433,6 +101952,21 @@ function parseExternalAiPatchFromObject(rawObj) {
         });
         continue;
       }
+      if (isCallIdProtectedByActiveSession(existing.id)) {
+        const w = `تماس «${existing.title}» در حال اجرا یا در صف/تعویق است و امکان حذف یا تغییر آن تا پایان تماس وجود ندارد.`;
+        warnings.push(w);
+        previewManageCalls.push({
+          item,
+          valid: false,
+          isActiveCallProtected: true,
+          warning: w,
+          existingTitle: existing.title,
+          scheduleLabel,
+          previewLabel: title || existing.title,
+          previewDetail: op === "delete" ? "حذف مسدود (تماس فعال)" : "ویرایش مسدود (تماس فعال)"
+        });
+        continue;
+      }
       let preservedAudioCount = 0;
       if (op === "update") {
         if (existing.ringtone_local_ref) preservedAudioCount += 1;
@@ -102256,6 +102790,12 @@ async function applyExternalAiPatch(patch2, selection) {
           warnings.push(`سناریوی تماس «${callItem.callId}» برای حذف یافت نشد.`);
           continue;
         }
+        if (isCallIdProtectedByActiveSession(existing.id)) {
+          warnings.push(
+            `تماس «${existing.title}» در حال اجرا یا در صف/تعویق است و حذف آن مسدود شد.`
+          );
+          continue;
+        }
         CallScenarioStore.delete(existing.id);
         callsChanged += 1;
         continue;
@@ -102293,6 +102833,12 @@ async function applyExternalAiPatch(patch2, selection) {
         const existing = CallScenarioStore.get(callItem.callId);
         if (!existing) {
           warnings.push(`سناریوی تماس «${callItem.callId}» برای ویرایش یافت نشد.`);
+          continue;
+        }
+        if (isCallIdProtectedByActiveSession(existing.id)) {
+          warnings.push(
+            `تماس «${existing.title}» در حال اجرا یا در صف/تعویق است و تغییر آن تا پایان تماس مسدود شد.`
+          );
           continue;
         }
         const existingStepById = new Map(existing.steps.map((s2) => [s2.id, s2]));
@@ -105270,93 +105816,101 @@ function AiChatView() {
                   className: "rounded-xl border p-3.5 space-y-3",
                   style: { backgroundColor: subSurfaceBg, borderColor: cardBorder },
                   children: [
-                    nonDeleteCalls.length > 0 && /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-2.5", children: [
-                      /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "flex items-center justify-between gap-2 cursor-pointer select-none", children: /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { className: "flex items-center gap-2 text-xs font-bold", style: { color: fg }, children: [
-                        /* @__PURE__ */ jsxRuntimeExports.jsx(
-                          "input",
-                          {
-                            type: "checkbox",
-                            checked: selection.manageCalls,
-                            onChange: (e) => setSelection((s2) => ({ ...s2, manageCalls: e.target.checked })),
-                            className: "accent-indigo-600 h-4 w-4 rounded cursor-pointer"
-                          }
-                        ),
-                        /* @__PURE__ */ jsxRuntimeExports.jsx(PhoneCall, { className: "h-3.5 w-3.5 text-indigo-400 shrink-0" }),
-                        /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { children: [
-                          "تماس‌های اجباری اندروید (",
-                          toPersianDigits(nonDeleteCalls.length),
-                          " مورد)"
-                        ] })
-                      ] }) }),
-                      /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "space-y-2", children: nonDeleteCalls.map((callEntry, cIdx) => {
-                        const steps = callEntry.item.steps || [];
-                        return /* @__PURE__ */ jsxRuntimeExports.jsxs(
-                          "div",
-                          {
-                            className: "rounded-xl border p-3 space-y-2 text-xs",
-                            style: {
-                              backgroundColor: surfaceBg,
-                              borderColor: callEntry.valid ? cardBorder : "rgba(244, 63, 94, 0.4)"
-                            },
-                            children: [
-                              /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex flex-wrap items-center justify-between gap-2", children: [
-                                /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center gap-2 min-w-0", children: [
-                                  /* @__PURE__ */ jsxRuntimeExports.jsx(
-                                    "span",
-                                    {
-                                      className: `px-2 py-0.5 rounded-md border text-[10px] font-bold ${callEntry.item.op === "add" ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-400" : "border-indigo-500/35 bg-indigo-500/10 text-indigo-400"}`,
-                                      children: callEntry.item.op === "add" ? "+ تماس جدید" : "ویرایش تماس"
-                                    }
-                                  ),
-                                  /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "font-bold truncate", style: { color: fg }, children: callEntry.previewLabel }),
-                                  callEntry.existingTitle && callEntry.item.title && callEntry.existingTitle !== callEntry.item.title && /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { className: "text-[11px] line-through opacity-55", style: { color: fgMuted }, children: [
-                                    "(",
-                                    callEntry.existingTitle,
-                                    ")"
+                    nonDeleteCalls.length > 0 && (() => {
+                      const hasValidNonDeleteCalls = nonDeleteCalls.some((c2) => c2.valid);
+                      return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-2.5", children: [
+                        /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "flex items-center justify-between gap-2 cursor-pointer select-none", children: /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { className: "flex items-center gap-2 text-xs font-bold", style: { color: fg }, children: [
+                          /* @__PURE__ */ jsxRuntimeExports.jsx(
+                            "input",
+                            {
+                              type: "checkbox",
+                              disabled: !hasValidNonDeleteCalls,
+                              checked: selection.manageCalls && hasValidNonDeleteCalls,
+                              onChange: (e) => setSelection((s2) => ({ ...s2, manageCalls: e.target.checked })),
+                              className: "accent-indigo-600 h-4 w-4 rounded cursor-pointer disabled:opacity-40"
+                            }
+                          ),
+                          /* @__PURE__ */ jsxRuntimeExports.jsx(PhoneCall, { className: "h-3.5 w-3.5 text-indigo-400 shrink-0" }),
+                          /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { children: [
+                            "تماس‌های اجباری اندروید (",
+                            toPersianDigits(nonDeleteCalls.length),
+                            " مورد)"
+                          ] })
+                        ] }) }),
+                        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "space-y-2", children: nonDeleteCalls.map((callEntry, cIdx) => {
+                          const steps = callEntry.item.steps || [];
+                          return /* @__PURE__ */ jsxRuntimeExports.jsxs(
+                            "div",
+                            {
+                              className: "rounded-xl border p-3 space-y-2 text-xs",
+                              style: {
+                                backgroundColor: surfaceBg,
+                                borderColor: callEntry.valid ? cardBorder : "rgba(244, 63, 94, 0.4)"
+                              },
+                              children: [
+                                /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex flex-wrap items-center justify-between gap-2", children: [
+                                  /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center gap-2 min-w-0", children: [
+                                    /* @__PURE__ */ jsxRuntimeExports.jsx(
+                                      "span",
+                                      {
+                                        className: `px-2 py-0.5 rounded-md border text-[10px] font-bold ${callEntry.item.op === "add" ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-400" : "border-indigo-500/35 bg-indigo-500/10 text-indigo-400"}`,
+                                        children: callEntry.item.op === "add" ? "+ تماس جدید" : "ویرایش تماس"
+                                      }
+                                    ),
+                                    /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "font-bold truncate", style: { color: fg }, children: callEntry.previewLabel }),
+                                    callEntry.existingTitle && callEntry.item.title && callEntry.existingTitle !== callEntry.item.title && /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { className: "text-[11px] line-through opacity-55", style: { color: fgMuted }, children: [
+                                      "(",
+                                      callEntry.existingTitle,
+                                      ")"
+                                    ] })
+                                  ] }),
+                                  /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex flex-wrap items-center gap-1.5 text-[10px]", style: { color: fgMuted }, children: [
+                                    callEntry.previewDetail && /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "px-2 py-0.5 rounded border", style: { borderColor: cardBorder }, children: callEntry.previewDetail }),
+                                    typeof callEntry.preservedAudioCount === "number" && callEntry.preservedAudioCount > 0 && /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { className: "px-2 py-0.5 rounded border border-emerald-500/35 bg-emerald-500/10 text-emerald-400 font-semibold", children: [
+                                      toPersianDigits(callEntry.preservedAudioCount),
+                                      " صدای محلی حفظ می‌شود"
+                                    ] })
                                   ] })
                                 ] }),
-                                /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex flex-wrap items-center gap-1.5 text-[10px]", style: { color: fgMuted }, children: [
-                                  callEntry.previewDetail && /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "px-2 py-0.5 rounded border", style: { borderColor: cardBorder }, children: callEntry.previewDetail }),
-                                  typeof callEntry.preservedAudioCount === "number" && callEntry.preservedAudioCount > 0 && /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { className: "px-2 py-0.5 rounded border border-emerald-500/35 bg-emerald-500/10 text-emerald-400 font-semibold", children: [
-                                    toPersianDigits(callEntry.preservedAudioCount),
-                                    " صدای محلی حفظ می‌شود"
-                                  ] })
-                                ] })
-                              ] }),
-                              !callEntry.valid && callEntry.warning ? /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "text-[11px] text-rose-400", children: callEntry.warning }) : steps.length > 0 && /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "space-y-1 pt-1 border-t", style: { borderColor: cardBorder }, children: steps.map((st, sIdx) => {
-                                var _a;
-                                const refInfo = (_a = callEntry.stepRefResolutions) == null ? void 0 : _a[sIdx];
-                                return /* @__PURE__ */ jsxRuntimeExports.jsxs(
-                                  "div",
-                                  {
-                                    className: "flex flex-wrap items-center justify-between gap-2 text-[11px]",
-                                    children: [
-                                      /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { className: "truncate", style: { color: fg }, children: [
-                                        toPersianDigits(sIdx + 1),
-                                        ". ",
-                                        st.text
-                                      ] }),
-                                      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex flex-wrap items-center gap-1.5 text-[10px]", style: { color: fgMuted }, children: [
-                                        /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: st.step_type === "timer" ? `تایمر ${toPersianDigits(st.duration_minutes || 10)}د` : st.step_type === "guided_views" ? "صفحات مجاز" : "تایید" }),
-                                        refInfo && /* @__PURE__ */ jsxRuntimeExports.jsx(
-                                          "span",
-                                          {
-                                            className: `px-1.5 py-0.5 rounded border ${refInfo.found ? "border-indigo-500/35 bg-indigo-500/10 text-indigo-300" : "border-rose-500/35 bg-rose-500/10 text-rose-400"}`,
-                                            children: refInfo.found ? `لینک: ${refInfo.resolvedTitle}` : `مرجع نامعتبر (@ref:${refInfo.ref})`
-                                          }
-                                        )
-                                      ] })
-                                    ]
-                                  },
-                                  `call-${cIdx}-st-${sIdx}`
-                                );
-                              }) })
-                            ]
-                          },
-                          `call-${cIdx}`
-                        );
-                      }) })
-                    ] }),
+                                callEntry.isActiveCallProtected && /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "inline-flex items-center gap-1.5 rounded-md border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[11px] font-bold text-rose-400", children: [
+                                  /* @__PURE__ */ jsxRuntimeExports.jsx(Lock, { className: "h-3 w-3 shrink-0" }),
+                                  /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: "قفل حفاظتی تماس فعال" })
+                                ] }),
+                                !callEntry.valid && callEntry.warning ? /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "text-[11px] text-rose-400", children: callEntry.warning }) : steps.length > 0 && /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "space-y-1 pt-1 border-t", style: { borderColor: cardBorder }, children: steps.map((st, sIdx) => {
+                                  var _a;
+                                  const refInfo = (_a = callEntry.stepRefResolutions) == null ? void 0 : _a[sIdx];
+                                  return /* @__PURE__ */ jsxRuntimeExports.jsxs(
+                                    "div",
+                                    {
+                                      className: "flex flex-wrap items-center justify-between gap-2 text-[11px]",
+                                      children: [
+                                        /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { className: "truncate", style: { color: fg }, children: [
+                                          toPersianDigits(sIdx + 1),
+                                          ". ",
+                                          st.text
+                                        ] }),
+                                        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex flex-wrap items-center gap-1.5 text-[10px]", style: { color: fgMuted }, children: [
+                                          /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: st.step_type === "timer" ? `تایمر ${toPersianDigits(st.duration_minutes || 10)}د` : st.step_type === "guided_views" ? "صفحات مجاز" : "تایید" }),
+                                          refInfo && /* @__PURE__ */ jsxRuntimeExports.jsx(
+                                            "span",
+                                            {
+                                              className: `px-1.5 py-0.5 rounded border ${refInfo.found ? "border-indigo-500/35 bg-indigo-500/10 text-indigo-300" : "border-rose-500/35 bg-rose-500/10 text-rose-400"}`,
+                                              children: refInfo.found ? `لینک: ${refInfo.resolvedTitle}` : `مرجع نامعتبر (@ref:${refInfo.ref})`
+                                            }
+                                          )
+                                        ] })
+                                      ]
+                                    },
+                                    `call-${cIdx}-st-${sIdx}`
+                                  );
+                                }) })
+                              ]
+                            },
+                            `call-${cIdx}`
+                          );
+                        }) })
+                      ] });
+                    })(),
                     deleteCalls.length > 0 && /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 space-y-2.5", children: [
                       /* @__PURE__ */ jsxRuntimeExports.jsxs("label", { className: "flex flex-wrap items-center justify-between gap-2 cursor-pointer select-none", children: [
                         /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { className: "flex items-center gap-2 text-xs font-bold text-rose-400", children: [
@@ -105425,7 +105979,10 @@ function AiChatView() {
                                 /* @__PURE__ */ jsxRuntimeExports.jsx(Trash2, { className: "h-3.5 w-3.5 text-rose-400 shrink-0" }),
                                 /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "font-bold", style: { color: fg }, children: callEntry.existingTitle || callEntry.previewLabel })
                               ] }),
-                              !callEntry.valid && callEntry.warning && /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "text-[11px] text-rose-400", children: callEntry.warning })
+                              !callEntry.valid && callEntry.warning || callEntry.isActiveCallProtected ? /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { className: "inline-flex items-center gap-1 text-[11px] text-rose-400", children: [
+                                callEntry.isActiveCallProtected && /* @__PURE__ */ jsxRuntimeExports.jsx(Lock, { className: "h-3 w-3 shrink-0" }),
+                                /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: callEntry.warning })
+                              ] }) : null
                             ]
                           },
                           `del-call-${cIdx}`
@@ -106086,7 +106643,9 @@ function ActiveCallOverlay({
   const [stepAudioUrl, setStepAudioUrl] = reactExports.useState(null);
   const [audioMissingLocally, setAudioMissingLocally] = reactExports.useState(false);
   const [isPlayingStepAudio, setIsPlayingStepAudio] = reactExports.useState(false);
-  const [remainingSec, setRemainingSec] = reactExports.useState(0);
+  const [remainingSec, setRemainingSec] = reactExports.useState(
+    () => session ? computeRemainingCallTimerSec(session) : 0
+  );
   const stepAudioElRef = reactExports.useRef(null);
   const timerFinishedHandledRef = reactExports.useRef(null);
   const steps = (scenario == null ? void 0 : scenario.steps) || [];
@@ -106160,6 +106719,12 @@ function ActiveCallOverlay({
     };
   }, [variant, shouldRender, session == null ? void 0 : session.callId, session == null ? void 0 : session.stepStatus, scenario == null ? void 0 : scenario.ringtone_local_ref]);
   reactExports.useEffect(() => {
+    if (!shouldRender || !session || session.isPreview || session.snoozedUntil) {
+      return;
+    }
+    void clearDeliveredCallNotifications();
+  }, [shouldRender, session == null ? void 0 : session.callId, session == null ? void 0 : session.isPreview, session == null ? void 0 : session.snoozedUntil]);
+  reactExports.useEffect(() => {
     if (variant !== "modal") return;
     return () => {
       isRingingActiveRef.current = false;
@@ -106225,24 +106790,115 @@ function ActiveCallOverlay({
       return;
     }
     const runKey = `${session.callId}_${session.currentStepIndex}_${session.timerStartedAt || 0}`;
-    const syncTick = () => {
-      const rem = computeRemainingCallTimerSec(session, Date.now());
-      setRemainingSec(rem);
-      if (rem <= 0 && timerFinishedHandledRef.current !== runKey) {
-        timerFinishedHandledRef.current = runKey;
-        if (step2 && !session.isPreview) {
-          completeCallStepLinkedItem(step2, session.dateStr);
-        }
-        playDialogueBlipTick("ا");
-        saveActiveCallSession({
-          ...session,
-          stepStatus: "timer_finished"
-        });
+    const targetSec = Math.max(1, Number(session.timerTargetSec) || 1);
+    const initialRem = computeRemainingCallTimerSec(session, Date.now());
+    let anchorElapsedSec = Math.max(0, targetSec - initialRem);
+    let anchorPerfMs = typeof performance !== "undefined" ? performance.now() : 0;
+    let lastFlushElapsed = anchorElapsedSec;
+    let cancelled2 = false;
+    const finishTimerRun = (latest2) => {
+      if (timerFinishedHandledRef.current === runKey) return;
+      timerFinishedHandledRef.current = runKey;
+      setRemainingSec(0);
+      if (step2 && !latest2.isPreview) {
+        completeCallStepLinkedItem(step2, latest2.dateStr);
+      }
+      playDialogueBlipTick("ا");
+      saveActiveCallSession({
+        ...latest2,
+        timerElapsedSec: Math.max(latest2.timerElapsedSec || 0, targetSec),
+        timerLastWallAt: Math.max(latest2.timerLastWallAt || 0, Date.now()),
+        stepStatus: "timer_finished"
+      });
+    };
+    const getMonotonicElapsed = () => {
+      const perfDelta = typeof performance !== "undefined" ? Math.max(0, Math.floor((performance.now() - anchorPerfMs) / 1e3)) : 0;
+      return anchorElapsedSec + perfDelta;
+    };
+    const syncFromNativeClock = async (flushStorage) => {
+      const rtMs = await getNativeElapsedRealtimeMs();
+      if (cancelled2) return;
+      const latest2 = getActiveCallSessionSync();
+      if (!latest2 || latest2.callId !== session.callId || latest2.currentStepIndex !== session.currentStepIndex || latest2.stepStatus !== "timer_running") {
+        return;
+      }
+      const mono = getMonotonicElapsed();
+      const progressed = advanceCallTimerProgress(latest2, Date.now(), {
+        currentElapsedRealtimeMs: rtMs,
+        monotonicElapsedSec: mono
+      });
+      const remAfter = computeRemainingCallTimerSec(progressed, Date.now(), rtMs);
+      anchorElapsedSec = Math.max(0, targetSec - remAfter);
+      anchorPerfMs = typeof performance !== "undefined" ? performance.now() : 0;
+      setRemainingSec(remAfter);
+      if (remAfter <= 0) {
+        finishTimerRun(progressed);
+        return;
+      }
+      {
+        lastFlushElapsed = progressed.timerElapsedSec || anchorElapsedSec;
+        saveActiveCallSession(progressed, true);
       }
     };
-    syncTick();
+    const syncTick = () => {
+      const latest2 = getActiveCallSessionSync() || session;
+      if (latest2.callId !== session.callId || latest2.currentStepIndex !== session.currentStepIndex || latest2.stepStatus !== "timer_running") {
+        return;
+      }
+      const mono = getMonotonicElapsed();
+      const effectiveElapsed = Math.max(latest2.timerElapsedSec || 0, mono);
+      const rem = Math.max(0, targetSec - effectiveElapsed);
+      setRemainingSec(rem);
+      if (rem <= 0) {
+        finishTimerRun(latest2);
+        return;
+      }
+      if (effectiveElapsed - lastFlushElapsed >= 5) {
+        lastFlushElapsed = effectiveElapsed;
+        const flushed = advanceCallTimerProgress(latest2, Date.now(), {
+          monotonicElapsedSec: effectiveElapsed
+        });
+        saveActiveCallSession(flushed, true);
+        void syncFromNativeClock();
+      }
+    };
+    setRemainingSec(initialRem);
+    if (initialRem <= 0) {
+      finishTimerRun(session);
+    } else {
+      void syncFromNativeClock();
+    }
+    const handleVisibilityOrHide = () => {
+      if (document.visibilityState === "hidden") {
+        const latest2 = getActiveCallSessionSync() || session;
+        if (latest2.stepStatus === "timer_running") {
+          const flushed = advanceCallTimerProgress(latest2, Date.now(), {
+            monotonicElapsedSec: getMonotonicElapsed()
+          });
+          saveActiveCallSession(flushed, true);
+        }
+      } else if (document.visibilityState === "visible") {
+        void syncFromNativeClock();
+      }
+    };
+    const handlePageHide = () => {
+      const latest2 = getActiveCallSessionSync() || session;
+      if (latest2.stepStatus === "timer_running") {
+        const flushed = advanceCallTimerProgress(latest2, Date.now(), {
+          monotonicElapsedSec: getMonotonicElapsed()
+        });
+        saveActiveCallSession(flushed, true);
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityOrHide);
+    window.addEventListener("pagehide", handlePageHide);
     const interval = setInterval(syncTick, 400);
-    return () => clearInterval(interval);
+    return () => {
+      cancelled2 = true;
+      clearInterval(interval);
+      document.removeEventListener("visibilitychange", handleVisibilityOrHide);
+      window.removeEventListener("pagehide", handlePageHide);
+    };
   }, [
     shouldRender,
     session == null ? void 0 : session.callId,
@@ -106259,7 +106915,8 @@ function ActiveCallOverlay({
       "div",
       {
         dir: "rtl",
-        className: "fixed inset-0 z-50 flex items-center justify-center p-4",
+        "data-prevent-pull-refresh": "true",
+        className: "fixed inset-0 z-[200] flex items-center justify-center p-4",
         style: { backgroundColor: "rgba(13,13,13,0.92)", backdropFilter: "blur(6px)" },
         children: /* @__PURE__ */ jsxRuntimeExports.jsxs(
           "div",
@@ -106313,6 +106970,10 @@ function ActiveCallOverlay({
       stepStatus: "active_step",
       timerStartedAt: void 0,
       timerTargetSec: void 0,
+      timerElapsedSec: void 0,
+      timerLastWallAt: void 0,
+      timerElapsedRealtimeAtStart: void 0,
+      timerBaselineElapsedSec: void 0,
       timerExtended: void 0
     });
   };
@@ -106325,26 +106986,39 @@ function ActiveCallOverlay({
     stopCallRingtone();
   };
   const handleSnoozeCall = () => {
+    if (!scenario.allow_snooze && !session.isPreview) {
+      return;
+    }
     isRingingActiveRef.current = false;
     snoozeActiveCallSession(scenario.snooze_minutes);
     stopCallRingtone();
   };
   const handleStartTimer = () => {
     const mins = Math.max(1, Math.round(step2.duration_minutes || 5));
+    const now2 = Date.now();
     saveActiveCallSession({
       ...session,
       stepStatus: "timer_running",
-      timerStartedAt: Date.now(),
+      timerStartedAt: now2,
       timerTargetSec: mins * 60,
+      timerElapsedSec: 0,
+      timerLastWallAt: now2,
+      timerElapsedRealtimeAtStart: void 0,
+      timerBaselineElapsedSec: 0,
       timerExtended: false
     });
   };
   const handleExtendTimer = () => {
+    const now2 = Date.now();
     saveActiveCallSession({
       ...session,
       stepStatus: "timer_running",
-      timerStartedAt: Date.now(),
+      timerStartedAt: now2,
       timerTargetSec: 5 * 60,
+      timerElapsedSec: 0,
+      timerLastWallAt: now2,
+      timerElapsedRealtimeAtStart: void 0,
+      timerBaselineElapsedSec: 0,
       timerExtended: true
     });
   };
@@ -106375,6 +107049,7 @@ function ActiveCallOverlay({
       {
         dir: "rtl",
         "data-testid": "sticky-call-header",
+        "data-prevent-pull-refresh": "true",
         className: "w-full border-b px-3 sm:px-4 py-2.5",
         style: {
           backgroundColor: isDark ? "#111114" : "#f8fafc",
@@ -106459,7 +107134,8 @@ function ActiveCallOverlay({
     {
       dir: "rtl",
       "data-testid": "active-call-overlay",
-      className: "fixed inset-0 z-50 flex items-center justify-center p-4 overflow-y-auto",
+      "data-prevent-pull-refresh": "true",
+      className: "fixed inset-0 z-[200] flex items-center justify-center p-4 overflow-y-auto",
       style: {
         backgroundColor: isDark ? "rgba(10, 10, 12, 0.96)" : "rgba(15, 23, 42, 0.85)",
         backdropFilter: "blur(8px)"
@@ -106954,7 +107630,7 @@ function PlannerFloatingTimer() {
     }
   ) });
 }
-function PrayerTimelineBar() {
+function PrayerTimelineBar({ disabled = false }) {
   const [province, setProvince] = reactExports.useState(() => PrayerSettingsService.getProvince());
   const [city, setCity] = reactExports.useState(() => PrayerSettingsService.getCity());
   const [offset3, setOffset] = reactExports.useState(() => PrayerSettingsService.getOffset());
@@ -106962,6 +107638,12 @@ function PrayerTimelineBar() {
   const [isOpen, setIsOpen] = reactExports.useState(false);
   const [showSettings, setShowSettings] = reactExports.useState(false);
   const containerRef = reactExports.useRef(null);
+  reactExports.useEffect(() => {
+    if (disabled) {
+      setIsOpen(false);
+      setShowSettings(false);
+    }
+  }, [disabled]);
   reactExports.useEffect(() => {
     const timer = setInterval(() => {
       setNow(/* @__PURE__ */ new Date());
@@ -107087,11 +107769,14 @@ function PrayerTimelineBar() {
     "div",
     {
       ref: containerRef,
-      className: "relative w-full select-none z-20 border-b border-white/[0.06] bg-[#0c0c0e]/95 backdrop-blur-md transition-all",
-      onClick: () => setIsOpen((prev) => !prev),
-      title: "تایم‌لاین ساعت و اوقات نماز (۵:۰۰ تا ۲۴:۰۰) - کلیک برای مشاهده جزئیات و تنظیم شهر",
+      "aria-disabled": disabled,
+      className: `relative w-full select-none z-20 border-b border-white/[0.06] bg-[#0c0c0e]/95 backdrop-blur-md transition-all ${disabled ? "pointer-events-none opacity-60" : ""}`,
+      onClick: () => {
+        if (!disabled) setIsOpen((prev) => !prev);
+      },
+      title: disabled ? "در حین تماس قفل است" : "تایم‌لاین ساعت و اوقات نماز (۵:۰۰ تا ۲۴:۰۰) - کلیک برای مشاهده جزئیات و تنظیم شهر",
       children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "max-w-5xl mx-auto px-3 sm:px-4 pt-1.5 pb-1 cursor-pointer", children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: `max-w-5xl mx-auto px-3 sm:px-4 pt-1.5 pb-1 ${disabled ? "cursor-not-allowed" : "cursor-pointer"}`, children: [
           /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "relative w-full h-3.5 mb-0.5 text-[9px] font-mono select-none", dir: "ltr", children: allHours.map((h) => {
             const pos = (h * 60 - START_MIN) / TOTAL_MIN * 100;
             const isVisibleOnMobile = h % 2 === 1 || h === 24;
@@ -109714,14 +110399,24 @@ function BackupModal({ isOpen, onClose, onSuccess }) {
     }
   ) });
 }
-function PullToRefresh({ children }) {
+function PullToRefresh({ children, disabled = false }) {
   const [pullY, setPullY] = reactExports.useState(0);
   const [isRefreshing, setIsRefreshing] = reactExports.useState(false);
   const [justFinished, setJustFinished] = reactExports.useState(false);
   const startYRef = reactExports.useRef(0);
   const isPullingRef = reactExports.useRef(false);
   const THRESHOLD = 65;
+  reactExports.useEffect(() => {
+    if (disabled) {
+      isPullingRef.current = false;
+      setPullY(0);
+    }
+  }, [disabled]);
   const handleTouchStart = reactExports.useCallback((e) => {
+    if (disabled) {
+      isPullingRef.current = false;
+      return;
+    }
     const target = e.target;
     if (target && target.closest("[data-prevent-pull-refresh='true']")) {
       isPullingRef.current = false;
@@ -109733,9 +110428,15 @@ function PullToRefresh({ children }) {
     } else {
       isPullingRef.current = false;
     }
-  }, [isRefreshing]);
+  }, [disabled, isRefreshing]);
   const handleTouchMove = reactExports.useCallback((e) => {
-    if (!isPullingRef.current || isRefreshing) return;
+    if (disabled || !isPullingRef.current || isRefreshing) {
+      if (disabled) {
+        isPullingRef.current = false;
+        setPullY(0);
+      }
+      return;
+    }
     const currentY = e.touches[0].clientY;
     const diff = currentY - startYRef.current;
     if (diff > 0 && window.scrollY <= 2) {
@@ -109748,8 +110449,13 @@ function PullToRefresh({ children }) {
       setPullY(0);
       isPullingRef.current = false;
     }
-  }, [isRefreshing]);
+  }, [disabled, isRefreshing]);
   const handleTouchEnd = reactExports.useCallback(async () => {
+    if (disabled) {
+      isPullingRef.current = false;
+      setPullY(0);
+      return;
+    }
     if (!isPullingRef.current || isRefreshing) return;
     isPullingRef.current = false;
     if (pullY >= THRESHOLD) {
@@ -109779,8 +110485,9 @@ function PullToRefresh({ children }) {
     } else {
       setPullY(0);
     }
-  }, [pullY, isRefreshing]);
+  }, [disabled, pullY, isRefreshing]);
   reactExports.useEffect(() => {
+    if (disabled) return;
     window.addEventListener("touchstart", handleTouchStart, { passive: true });
     window.addEventListener("touchmove", handleTouchMove, { passive: false });
     window.addEventListener("touchend", handleTouchEnd);
@@ -109791,7 +110498,7 @@ function PullToRefresh({ children }) {
       window.removeEventListener("touchend", handleTouchEnd);
       window.removeEventListener("touchcancel", handleTouchEnd);
     };
-  }, [handleTouchStart, handleTouchMove, handleTouchEnd]);
+  }, [disabled, handleTouchStart, handleTouchMove, handleTouchEnd]);
   const isTriggered = pullY >= THRESHOLD;
   return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "relative w-full", children: [
     (pullY > 0 || isRefreshing) && /* @__PURE__ */ jsxRuntimeExports.jsx(
@@ -109874,6 +110581,7 @@ function AppContent() {
     () => getActiveCallSessionSync()
   );
   const [loading, setLoading] = reactExports.useState(false);
+  const [nativeCallEngineReady, setNativeCallEngineReady] = reactExports.useState(false);
   const [showIntro, setShowIntro] = reactExports.useState(false);
   const [introKey, setIntroKey] = reactExports.useState(0);
   const showIntroRef = reactExports.useRef(false);
@@ -109889,19 +110597,43 @@ function AppContent() {
   }, [menuOpen]);
   const activeCallScenario = activeCallSession ? callScenarios.find((c2) => c2.id === activeCallSession.callId) || CallScenarioStore.get(activeCallSession.callId) : null;
   const visibleCallSession = activeCallSession && !activeCallSession.snoozedUntil ? activeCallSession : null;
+  const isCallActive = Boolean(visibleCallSession);
+  const isModalCallActive = Boolean(
+    visibleCallSession && visibleCallSession.stepStatus !== "guided_views"
+  );
   const allowedViewsLocked = getAllowedViewsForActiveCall(
     visibleCallSession,
     activeCallScenario
   );
   const allowedViewsLockedRef = reactExports.useRef(allowedViewsLocked);
+  const visibleCallSessionRef = reactExports.useRef(visibleCallSession);
+  const wasCallActiveRef = reactExports.useRef(isCallActive);
   reactExports.useEffect(() => {
     allowedViewsLockedRef.current = allowedViewsLocked;
   }, [allowedViewsLocked]);
+  reactExports.useEffect(() => {
+    visibleCallSessionRef.current = visibleCallSession;
+  }, [visibleCallSession]);
   reactExports.useEffect(() => {
     if (allowedViewsLocked && allowedViewsLocked.length > 0 && !allowedViewsLocked.includes(view)) {
       setView(allowedViewsLocked[0]);
     }
   }, [allowedViewsLocked, view]);
+  const navigateSafely = reactExports.useCallback((nextViewId) => {
+    if (!nextViewId || !(nextViewId in VIEW_TITLES)) return;
+    const cur = getActiveCallSessionSync();
+    if (cur && !cur.snoozedUntil) {
+      if (cur.stepStatus !== "guided_views") {
+        return;
+      }
+      const sc = CallScenarioStore.get(cur.callId);
+      const allowed = getAllowedViewsForActiveCall(cur, sc);
+      if (allowed && !allowed.includes(nextViewId)) {
+        return;
+      }
+    }
+    setView(nextViewId);
+  }, []);
   reactExports.useEffect(() => {
     showIntroRef.current = showIntro;
   }, [showIntro]);
@@ -109917,19 +110649,23 @@ function AppContent() {
       const customEvent = e;
       const nextView = (_a = customEvent.detail) == null ? void 0 : _a.view;
       if (!nextView) return;
-      const locked = allowedViewsLockedRef.current;
-      if (locked && !locked.includes(nextView)) {
-        return;
-      }
-      setView(nextView);
+      navigateSafely(nextView);
     };
     window.addEventListener("navigate-view", handleNavigate);
     return () => window.removeEventListener("navigate-view", handleNavigate);
-  }, []);
+  }, [navigateSafely]);
   reactExports.useEffect(() => {
     const handleActiveCallChanged = (e) => {
       const next = e.detail ?? getActiveCallSessionSync();
       setActiveCallSession(next);
+      if (isAndroidNativeCallRuntime()) {
+        if (!next || next.snoozedUntil || next.isPreview) {
+          void stopStayFocusedServiceNative();
+          void clearDeliveredCallNotifications({ includeServiceNotif: true });
+        } else {
+          void clearDeliveredCallNotifications();
+        }
+      }
     };
     window.addEventListener(ACTIVE_CALL_CHANGED_EVENT, handleActiveCallChanged);
     return () => window.removeEventListener(ACTIVE_CALL_CHANGED_EVENT, handleActiveCallChanged);
@@ -109940,14 +110676,27 @@ function AppContent() {
     }
     let cancelled2 = false;
     const initNativeCallEngine = async () => {
-      const persisted = await loadPersistedActiveCallSession();
-      if (cancelled2 || !mountedRef.current) return;
-      if (persisted) {
-        setActiveCallSession(persisted);
-      }
-      const evaluated = evaluateDueCalls();
-      if (!cancelled2 && mountedRef.current && evaluated !== void 0) {
-        setActiveCallSession(getActiveCallSessionSync());
+      try {
+        const persisted = await loadPersistedActiveCallSession();
+        if (cancelled2 || !mountedRef.current) return;
+        if (persisted) {
+          setActiveCallSession(persisted);
+        }
+        const evaluated = evaluateDueCalls();
+        if (!cancelled2 && mountedRef.current && evaluated !== void 0) {
+          setActiveCallSession(getActiveCallSessionSync());
+        }
+        const current2 = getActiveCallSessionSync();
+        if (!current2 || current2.snoozedUntil || current2.isPreview) {
+          void stopStayFocusedServiceNative();
+          void clearDeliveredCallNotifications({ includeServiceNotif: true });
+        } else {
+          void clearDeliveredCallNotifications();
+        }
+      } finally {
+        if (!cancelled2 && mountedRef.current) {
+          setNativeCallEngineReady(true);
+        }
       }
     };
     void initNativeCallEngine();
@@ -109970,7 +110719,7 @@ function AppContent() {
     window.addEventListener("focusflow-data-changed", handleNativeDataSync);
     window.addEventListener("focusflow-db-synced", handleNativeDataSync);
     const backListenerPromise = App$2.addListener("backButton", () => {
-      const cur = activeCallRef.current;
+      const cur = getActiveCallSessionSync() ?? activeCallRef.current;
       if (cur && !cur.snoozedUntil) {
         if (menuOpenRef.current) {
           setMenuOpen(false);
@@ -109984,6 +110733,47 @@ function AppContent() {
       App$2.minimizeApp().catch(() => {
       });
     });
+    const appStateListenerPromise = App$2.addListener("appStateChange", ({ isActive: isActive2 }) => {
+      if (!isActive2) {
+        const cur = getActiveCallSessionSync();
+        if (!cur || cur.snoozedUntil) return;
+        if (cur.stepStatus === "timer_running") {
+          saveActiveCallSession(advanceCallTimerProgress(cur, Date.now()), true);
+          void getNativeElapsedRealtimeMs().then((rtMs) => {
+            if (!rtMs) return;
+            const latest2 = getActiveCallSessionSync();
+            if (latest2 && !latest2.snoozedUntil && latest2.stepStatus === "timer_running") {
+              saveActiveCallSession(
+                advanceCallTimerProgress(latest2, Date.now(), { currentElapsedRealtimeMs: rtMs }),
+                true
+              );
+            }
+          });
+        }
+        if (!cur.isPreview) {
+          void bringAppToFrontNative();
+        }
+      } else {
+        void (async () => {
+          const persisted = await loadPersistedActiveCallSession();
+          if (cancelled2 || !mountedRef.current) return;
+          if (persisted) {
+            setActiveCallSession(persisted);
+          }
+          evaluateDueCalls();
+          if (!cancelled2 && mountedRef.current) {
+            const current2 = getActiveCallSessionSync();
+            setActiveCallSession(current2);
+            if (!current2 || current2.snoozedUntil || current2.isPreview) {
+              void stopStayFocusedServiceNative();
+              void clearDeliveredCallNotifications({ includeServiceNotif: true });
+            } else {
+              void clearDeliveredCallNotifications();
+            }
+          }
+        })();
+      }
+    });
     return () => {
       cancelled2 = true;
       clearInterval(intervalId);
@@ -109993,9 +110783,33 @@ function AppContent() {
       window.removeEventListener("focusflow-db-synced", handleNativeDataSync);
       void backListenerPromise.then((handle) => handle.remove()).catch(() => {
       });
+      void appStateListenerPromise.then((handle) => handle.remove()).catch(() => {
+      });
     };
   }, []);
+  reactExports.useEffect(() => {
+    if (!isAndroidNativeCallRuntime()) return;
+    if (visibleCallSession && !visibleCallSession.isPreview) {
+      const sc = CallScenarioStore.get(visibleCallSession.callId);
+      void startStayFocusedServiceNative(
+        (sc == null ? void 0 : sc.title) || "تماس صوتی فعال FocusFlow",
+        "حالت تمرکز فعال است"
+      );
+      void clearDeliveredCallNotifications();
+    } else if (nativeCallEngineReady) {
+      void stopStayFocusedServiceNative();
+      void clearDeliveredCallNotifications({ includeServiceNotif: true });
+    }
+  }, [
+    nativeCallEngineReady,
+    visibleCallSession == null ? void 0 : visibleCallSession.callId,
+    visibleCallSession == null ? void 0 : visibleCallSession.isPreview
+  ]);
   const checkIntro = reactExports.useCallback(async () => {
+    const curCall = getActiveCallSessionSync();
+    if (curCall && !curCall.snoozedUntil) {
+      return;
+    }
     const autoIntroEnabled = AppSettingsService.get().autoShowIntro;
     const activeSession = getIntroSessionState();
     if (activeSession == null ? void 0 : activeSession.active) {
@@ -110056,6 +110870,10 @@ function AppContent() {
   }, [checkIntro]);
   reactExports.useEffect(() => {
     const handleTrigger = () => {
+      const curCall = getActiveCallSessionSync();
+      if (curCall && !curCall.snoozedUntil) {
+        return;
+      }
       manualIntroRef.current = true;
       saveIntroSessionState({
         active: true,
@@ -110072,6 +110890,23 @@ function AppContent() {
     return () => window.removeEventListener("trigger-intro-overlay", handleTrigger);
   }, []);
   const [isBackupOpen, setIsBackupOpen] = reactExports.useState(false);
+  const openBackupSafely = reactExports.useCallback(() => {
+    const cur = getActiveCallSessionSync();
+    if (cur && !cur.snoozedUntil) return;
+    setIsBackupOpen(true);
+  }, []);
+  reactExports.useEffect(() => {
+    if (isModalCallActive) {
+      setMenuOpen(false);
+    }
+    if (isCallActive) {
+      setIsBackupOpen(false);
+      setShowIntro(false);
+    } else if (wasCallActiveRef.current && !isCallActive) {
+      void checkIntro();
+    }
+    wasCallActiveRef.current = isCallActive;
+  }, [isCallActive, isModalCallActive, checkIntro]);
   const [pendingDelete, setPendingDelete] = reactExports.useState(null);
   reactExports.useEffect(() => {
     const handleRequestDelete = (e) => {
@@ -110382,7 +111217,7 @@ ${descText}` : descText.trim() ? descText : commentText;
     return /* @__PURE__ */ jsxRuntimeExports.jsx("div", { style: { backgroundColor: bg, color: fg, minHeight: "100vh" }, className: "flex items-center justify-center", children: /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "h-10 w-10 animate-spin rounded-full border-4 border-white/10 border-t-indigo-500" }) });
   }
   const isFixedViewportView = view === "notes";
-  return /* @__PURE__ */ jsxRuntimeExports.jsx(PullToRefresh, { children: /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { dir: "rtl", className: `${isFixedViewportView ? "h-dvh overflow-hidden" : "min-h-screen"} flex flex-col font-sans transition-colors duration-300`, style: { backgroundColor: bg, color: fg }, children: [
+  return /* @__PURE__ */ jsxRuntimeExports.jsx(PullToRefresh, { disabled: isCallActive, children: /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { dir: "rtl", className: `${isFixedViewportView ? "h-dvh overflow-hidden" : "min-h-screen"} flex flex-col font-sans transition-colors duration-300`, style: { backgroundColor: bg, color: fg }, children: [
     /* @__PURE__ */ jsxRuntimeExports.jsx(TaharatAmbientOverlay, {}),
     /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "sticky top-0 z-30 w-full shrink-0", children: [
       /* @__PURE__ */ jsxRuntimeExports.jsx(
@@ -110390,10 +111225,12 @@ ${descText}` : descText.trim() ? descText : commentText;
         {
           view,
           menuOpen,
-          onMenuToggle: () => setMenuOpen((o) => !o)
+          onMenuToggle: () => setMenuOpen((o) => !o),
+          callLocked: isCallActive,
+          modalCallLocked: isModalCallActive
         }
       ),
-      appSettings.showPrayerBar && /* @__PURE__ */ jsxRuntimeExports.jsx(PrayerTimelineBar, {}),
+      appSettings.showPrayerBar && /* @__PURE__ */ jsxRuntimeExports.jsx(PrayerTimelineBar, { disabled: isCallActive }),
       /* @__PURE__ */ jsxRuntimeExports.jsx(
         ActiveCallOverlay,
         {
@@ -110401,7 +111238,7 @@ ${descText}` : descText.trim() ? descText : commentText;
           session: visibleCallSession,
           scenario: activeCallScenario,
           currentView: view,
-          onNavigateView: (nextViewId) => setView(nextViewId)
+          onNavigateView: navigateSafely
         }
       )
     ] }),
@@ -110411,10 +111248,12 @@ ${descText}` : descText.trim() ? descText : commentText;
       {
         open: menuOpen,
         view,
-        onViewChange: (v) => setView(v),
+        onViewChange: navigateSafely,
         onClose: () => setMenuOpen(false),
-        onOpenBackup: () => setIsBackupOpen(true),
-        allowedViewsLocked
+        onOpenBackup: openBackupSafely,
+        allowedViewsLocked,
+        isCallActive,
+        modalCallLocked: isModalCallActive
       }
     ),
     /* @__PURE__ */ jsxRuntimeExports.jsx("main", { className: `mx-auto px-4 flex-1 w-full ${isFixedViewportView ? "py-3 sm:py-4 overflow-hidden min-h-0 flex flex-col max-w-5xl" : view === "settings" ? "py-6 max-w-6xl" : "py-6 max-w-5xl"}`, children: /* @__PURE__ */ jsxRuntimeExports.jsx(AnimatePresence, { mode: "wait", children: /* @__PURE__ */ jsxRuntimeExports.jsxs(
@@ -110473,8 +111312,8 @@ ${descText}` : descText.trim() ? descText : commentText;
           view === "settings" && /* @__PURE__ */ jsxRuntimeExports.jsx(
             SettingsView,
             {
-              onNavigateView: (v) => setView(v),
-              onOpenBackup: () => setIsBackupOpen(true)
+              onNavigateView: navigateSafely,
+              onOpenBackup: openBackupSafely
             }
           )
         ]
@@ -110483,9 +111322,9 @@ ${descText}` : descText.trim() ? descText : commentText;
     ) }) }),
     /* @__PURE__ */ jsxRuntimeExports.jsx("footer", { className: `mt-auto text-center text-xs select-none shrink-0 ${isFixedViewportView ? "py-2" : "py-4"}`, style: { color: fgMuted }, children: /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/5 border text-[11px]", style: { borderColor: cardBorder }, children: [
       /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: "نسخه" }),
-      /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "font-semibold", children: "۸.۰.۵" })
+      /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "font-semibold", children: APP_VERSION_FA })
     ] }) }),
-    /* @__PURE__ */ jsxRuntimeExports.jsx(AnimatePresence, { children: isBackupOpen && /* @__PURE__ */ jsxRuntimeExports.jsx(
+    /* @__PURE__ */ jsxRuntimeExports.jsx(AnimatePresence, { children: isBackupOpen && !isCallActive && /* @__PURE__ */ jsxRuntimeExports.jsx(
       BackupModal,
       {
         isOpen: isBackupOpen,
@@ -110493,7 +111332,7 @@ ${descText}` : descText.trim() ? descText : commentText;
         onSuccess: () => window.location.reload()
       }
     ) }),
-    /* @__PURE__ */ jsxRuntimeExports.jsx(AnimatePresence, { children: pendingDelete && /* @__PURE__ */ jsxRuntimeExports.jsx(
+    /* @__PURE__ */ jsxRuntimeExports.jsx(AnimatePresence, { children: pendingDelete && !isModalCallActive && /* @__PURE__ */ jsxRuntimeExports.jsx(
       DeleteConfirmationModal,
       {
         title: pendingDelete.title,
@@ -110504,7 +111343,7 @@ ${descText}` : descText.trim() ? descText : commentText;
         onCancel: () => setPendingDelete(null)
       }
     ) }),
-    /* @__PURE__ */ jsxRuntimeExports.jsx(AnimatePresence, { children: showIntro && /* @__PURE__ */ jsxRuntimeExports.jsx(
+    /* @__PURE__ */ jsxRuntimeExports.jsx(AnimatePresence, { children: showIntro && !isCallActive && /* @__PURE__ */ jsxRuntimeExports.jsx(
       IntroStressOverlay,
       {
         onClose: () => {
@@ -112197,6 +113036,10 @@ const web = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.defineProperty(
     z-index: 110;
   }
 
+  .z-\[200\] {
+    z-index: 200;
+  }
+
   .z-auto {
     z-index: auto;
   }
@@ -113047,7 +113890,15 @@ const web = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.defineProperty(
     flex: 1;
   }
 
-  .flex-shrink-0, .shrink-0 {
+  .flex-shrink-0 {
+    flex-shrink: 0;
+  }
+
+  .shrink {
+    flex-shrink: 1;
+  }
+
+  .shrink-0 {
     flex-shrink: 0;
   }
 
@@ -116837,6 +117688,10 @@ const web = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.defineProperty(
       .hover\:border-indigo-500\/60:hover {
         border-color: color-mix(in oklab, var(--color-indigo-500) 60%, transparent);
       }
+    }
+
+    .hover\:bg-amber-400:hover {
+      background-color: var(--color-amber-400);
     }
 
     .hover\:bg-amber-500:hover {

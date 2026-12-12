@@ -6,6 +6,7 @@ import { useThemeStyles } from "@/lib/useThemeStyles";
 import { Task, Habit, WeekdayIndex, StudyTopic, Note, NoteFolder, NoteLedgerItem, NoteSortMode, NoteType, CalendarEvent, CalendarEventInput, CallScenario, CallScenarioStore, TaskStore, HabitStore, TopicStore, NoteStore, NoteFolderStore, CalendarEventStore, RecurringActivity, RecurringActivityStore, confirmAndDelete, calculateHabitStreak } from "@/lib/store";
 import { flushActiveSubtaskOnTaskTransition } from "@/lib/subtaskTiming";
 import { getGregorianToday, addDays } from "@/lib/shamsi";
+import { APP_VERSION_FA } from "@/lib/appVersion";
 import { syncManager } from "@/lib/sync"; // مقداردهی اولیه سیستم هماهنگ‌سازی خودکار کلاینت با لپ‌تاپ
 import {
   clearIntroSessionState,
@@ -978,7 +979,7 @@ function AppContent() {
       <footer className={`mt-auto text-center text-xs select-none shrink-0 ${isFixedViewportView ? "py-2" : "py-4"}`} style={{ color: fgMuted }}>
         <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/5 border text-[11px]" style={{ borderColor: cardBorder }}>
           <span>نسخه</span>
-          <span className="font-semibold">۸.۰.۵</span>
+          <span className="font-semibold">{APP_VERSION_FA}</span>
         </div>
       </footer>
 

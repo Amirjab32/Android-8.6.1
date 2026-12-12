@@ -4,6 +4,7 @@ import { CheckSquare, LogOut, X, AlertTriangle, ShieldCheck, ShieldAlert, Databa
 import { useThemeStyles } from "@/lib/useThemeStyles";
 import { syncManager } from "@/lib/sync";
 import { toPersianDigits } from "@/lib/shamsi";
+import { APP_VERSION_FA } from "@/lib/appVersion";
 import { NavItemConfig } from "@/lib/navigation";
 import { APP_SETTINGS_EVENT, AppSettingsService } from "@/lib/appSettings";
 import { markLocalModified } from "@/lib/store";
@@ -414,7 +415,7 @@ export default function Sidebar({
               )}
 
               <div className="pt-1 text-center text-[11px] select-none" style={{ color: fgMuted }}>
-                <span>نسخه ۸.۰.۵</span>
+                <span>نسخه {APP_VERSION_FA}</span>
               </div>
             </div>
           </motion.div>
