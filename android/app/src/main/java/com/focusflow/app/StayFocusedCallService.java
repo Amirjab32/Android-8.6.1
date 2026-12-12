@@ -261,9 +261,6 @@ public class StayFocusedCallService extends Service {
             builder.setCategory(Notification.CATEGORY_SERVICE);
             builder.setVisibility(Notification.VISIBILITY_PRIVATE);
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            builder.setSilent(true);
-        }
 
         Notification notification = builder.build();
         notification.flags &= ~(Notification.FLAG_NO_CLEAR | Notification.FLAG_INSISTENT);
