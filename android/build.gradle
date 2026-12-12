@@ -4,6 +4,10 @@ buildscript {
     
     repositories {
         google()
+        maven {
+            name = 'GoogleMavenCentralMirror'
+            url 'https://maven-central.storage-download.googleapis.com/maven2/'
+        }
         mavenCentral()
     }
     dependencies {
@@ -20,6 +24,10 @@ apply from: "variables.gradle"
 allprojects {
     repositories {
         google()
+        maven {
+            name = 'GoogleMavenCentralMirror'
+            url 'https://maven-central.storage-download.googleapis.com/maven2/'
+        }
         mavenCentral()
     }
 }
